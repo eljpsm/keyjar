@@ -11,7 +11,7 @@ description = "A minimal CLI stash for API keys and small secrets, built for she
 repository = "https://github.com/eljpsm/keyjar"
 
 [dependencies]
-age = "0.12"
+age = "0.13"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
