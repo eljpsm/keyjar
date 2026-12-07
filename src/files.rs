@@ -13,7 +13,7 @@ use std::path::Path;
 pub(crate) fn write_private(path: &Path, bytes: &[u8], overwrite: bool) -> io::Result<()> {
     let dir = parent(path).ok_or_else(|| io::Error::other("path has no parent"))?;
     let mut file = tempfile::Builder::new()
-        .prefix(".keyjar-")
+        .prefix(&temp_prefix(path))
         .permissions(std::fs::Permissions::from_mode(0o600))
         .tempfile_in(dir)?;
     file.write_all(bytes)?;
@@ -26,6 +26,39 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8], overwrite: bool) -> io::R
     };
     persisted.map_err(|err| err.error)?;
     sync_dir(dir)
+}
+
+/// Make the last write into `path`'s directory durable. For a reader that
+/// relies on a file another process may not have synced yet.
+pub(crate) fn sync_parent(path: &Path) -> io::Result<()> {
+    sync_dir(parent(path).ok_or_else(|| io::Error::other("path has no parent"))?)
+}
+
+/// Remove temp files that a write cut short left beside `path` or its
+/// siblings (`path.old`). For an identity they hold a secret key, which must
+/// not outlive the key file the user deletes. Only call this while no other
+/// write to those files can be in flight.
+pub(crate) fn remove_stale_temps(path: &Path) -> io::Result<()> {
+    let (Some(dir), Some(name)) = (parent(path), path.file_name()) else {
+        return Ok(());
+    };
+    let prefix = format!(".{}", name.to_string_lossy());
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let file_name = file_name.to_string_lossy();
+        if file_name.starts_with(&prefix) && file_name.contains(".tmp-") {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Named after the target so a leftover is traceable to it, and so
+/// `remove_stale_temps` can find it.
+fn temp_prefix(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    format!(".{name}.tmp-")
 }
 
 /// Create `dir` and any missing ancestors as 0700. Each new directory is
@@ -99,6 +132,28 @@ mod tests {
         write_private(&path, b"two", true).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"two");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn stale_temps_are_removed_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("identity");
+        write_private(&path, b"key", false).unwrap();
+        for name in [
+            ".identity.tmp-a",
+            ".identity.old.tmp-b",
+            ".other.tmp-c",
+            "identity.lock",
+        ] {
+            std::fs::write(dir.path().join(name), b"").unwrap();
+        }
+        remove_stale_temps(&path).unwrap();
+        let mut left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, [".other.tmp-c", "identity", "identity.lock"]);
     }
 
     #[test]

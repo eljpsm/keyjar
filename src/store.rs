@@ -139,10 +139,10 @@ impl Store {
     /// `transform` maps each entry's ciphertext under `old` to ciphertext
     /// under `new`; every transform runs before anything is written, so a bad
     /// entry aborts with the store untouched. `checkpoint` runs between the
-    /// last transform and the first rewrite; the caller persists the new key
-    /// there, so at every crash point a key for every entry is on disk. The
-    /// marker is written last, which makes a finished-but-not-installed rekey
-    /// detectable from the outside.
+    /// last transform and the first rewrite; the caller makes the new key
+    /// durable there, so at every crash point a key for every entry is on
+    /// disk. The marker is written last, so a crash leaves it on `old` and the
+    /// caller can finish the move on a rerun.
     pub(crate) fn rekey(
         &self,
         old: &str,

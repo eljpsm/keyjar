@@ -1062,8 +1062,8 @@ fn a_bad_entry_stops_a_rotation_before_anything_changes() {
 }
 
 // A crash right after the old key was copied leaves identity.old equal to
-// identity. Rerunning in that store completes the rotation; from anywhere
-// else nothing changes.
+// identity. Rerunning in that store completes the rotation; from an empty
+// store nothing changes.
 #[test]
 fn a_rotation_cut_short_after_preserving_the_old_key_finishes_on_rerun() {
     let jar = Sandbox::new();
@@ -1076,6 +1076,10 @@ fn a_rotation_cut_short_after_preserving_the_old_key_finishes_on_rerun() {
     assert_eq!(code(&out), 1);
     assert_eq!(
         std::fs::read_to_string(identity_path(&jar)).unwrap(),
+        original
+    );
+    assert_eq!(
+        std::fs::read_to_string(old_identity_path(&jar)).unwrap(),
         original
     );
 
@@ -1166,12 +1170,90 @@ fn a_missing_identity_beside_leftover_keys_is_not_replaced() {
 
     let out = jar.run(&["rekey", "-f"]);
     assert_eq!(code(&out), 1);
-    assert!(stderr(&out).contains("mv "), "{}", stderr(&out));
+    let finish = format!(
+        "mv {} {}",
+        new_path.display(),
+        identity_path(&jar).display()
+    );
+    assert!(stderr(&out).contains(&finish), "{}", stderr(&out));
+    assert!(!stderr(&out).contains(".old &&"), "{}", stderr(&out));
 
+    // set must point at identity.new, the key the store needs, not at
+    // identity.old.
     let out = jar.run_with_stdin(&["set", "other"], b"v\n");
     assert_eq!(code(&out), 1);
-    assert!(stderr(&out).contains("exists"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("identity.new"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("keyjar rekey"), "{}", stderr(&out));
     assert!(!identity_path(&jar).exists());
+
+    std::fs::remove_file(old_identity_path(&jar)).unwrap();
+    let out = jar.run_with_stdin(&["set", "other"], b"v\n");
+    assert_eq!(code(&out), 1);
+    assert!(stderr(&out).contains("identity.new"), "{}", stderr(&out));
+    assert!(!identity_path(&jar).exists());
+}
+
+// The decision to copy the old key is made again at the checkpoint: a copy
+// deleted while the prompt waits must not leave the old key nowhere.
+#[test]
+fn terminal_rekey_rechecks_identity_old_after_the_prompt() {
+    let jar = Sandbox::new();
+    jar.set("k", b"v\n");
+    let original = std::fs::read_to_string(identity_path(&jar)).unwrap();
+    std::fs::write(old_identity_path(&jar), &original).unwrap();
+
+    let mut child = PtyChild::spawn(jar.command(&["rekey"]));
+    child.read_until(b"replace the identity? [y/N] ");
+    std::fs::remove_file(old_identity_path(&jar)).unwrap();
+    child.write(b"y\n");
+    assert!(child.finish().status.success());
+    assert_eq!(
+        std::fs::read_to_string(old_identity_path(&jar)).unwrap(),
+        original
+    );
+    assert_eq!(jar.run(&["get", "k"]).stdout, b"v");
+}
+
+// A write cut short leaves a temp file that may hold a secret key. rekey runs
+// with no other key write in flight, so it clears them.
+#[test]
+fn rekey_removes_temp_files_left_beside_the_identity() {
+    let jar = Sandbox::new();
+    jar.set("k", b"v\n");
+    let stale = jar.home.join("config/keyjar/.identity.old.tmp-abc123");
+    std::fs::write(&stale, "AGE-SECRET-KEY-PQ-1STALE").unwrap();
+
+    let out = jar.run(&["rekey", "-f"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(!stale.exists());
+}
+
+// A store on some other key, with no identity.old to blame, gets the plain
+// mismatch rather than an error naming a file that does not exist.
+#[test]
+fn rekey_of_a_store_on_an_unrelated_key_reports_a_mismatch() {
+    let jar = Sandbox::new();
+    jar.set("mine", b"v\n");
+    let other = jar.home.join("other-store");
+    let out = jar
+        .command(&["set", "theirs"])
+        .env("KEYJAR_STORE", &other)
+        .env("KEYJAR_IDENTITY", jar.home.join("other-identity"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            child.stdin.take().unwrap().write_all(b"x\n")?;
+            child.wait_with_output()
+        })
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let out = jar.run_in(&other, &["rekey", "-f"]);
+    assert_eq!(code(&out), 1);
+    assert!(stderr(&out).contains("does not match"), "{}", stderr(&out));
+    assert!(!old_identity_path(&jar).exists());
 }
 
 // Rekeys of different stores share one identity, so only one may run. The

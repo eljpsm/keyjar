@@ -313,6 +313,9 @@ fn rekey(store: &Store, force: bool, quiet: bool) -> anyhow::Result<ExitCode> {
         );
     }
     let _lock = lock_identity(&identity_path)?;
+    // Under the lock no other write to the key files can be in flight.
+    files::remove_stale_temps(&identity_path)
+        .with_context(|| format!("cleaning up beside {}", identity_path.display()))?;
     // Another rekey may have swapped the keys before the lock was taken.
     let old_identity = crypt::load_identity(&identity_path)?;
     let Some(marker) = store.bound_recipient()? else {
@@ -322,6 +325,9 @@ fn rekey(store: &Store, force: bool, quiet: bool) -> anyhow::Result<ExitCode> {
     };
     if marker != old_identity.recipient() {
         let Some(from) = left_behind(store, &old_identity, &old_path)? else {
+            if !old_path.exists() {
+                return Err(WrongIdentity.into());
+            }
             bail!(
                 "this store uses neither {} nor {}",
                 identity_path.display(),
@@ -336,7 +342,11 @@ fn rekey(store: &Store, force: bool, quiet: bool) -> anyhow::Result<ExitCode> {
             quiet,
         );
     }
-    let preserve = needs_preserving(&old_identity, &identity_path, &old_path)?;
+    // Refuse before the prompt; the checkpoint checks again, since identity.old
+    // can change while the prompt waits.
+    if old_path.exists() {
+        check_old_key(&old_identity, &identity_path, &old_path)?;
+    }
     // Rekeying from an older kind is the migration to the current one. Say so.
     let migration = (!old_identity.is_current())
         .then(|| format!(" from {} to {}", old_identity.kind(), crypt::CURRENT));
@@ -363,9 +373,15 @@ fn rekey(store: &Store, force: bool, quiet: bool) -> anyhow::Result<ExitCode> {
             crypt::encrypt(&new_identity, &plaintext)
         },
         || {
-            if preserve {
-                files::write_private(&old_path, &original, false)
-                    .with_context(|| format!("writing {}", old_path.display()))?;
+            match files::write_private(&old_path, &original, false) {
+                Ok(()) => {}
+                // A copy from a rotation cut short after this step.
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    check_old_key(&old_identity, &identity_path, &old_path)?;
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| format!("writing {}", old_path.display()));
+                }
             }
             crypt::write_identity_file(&identity_path, &new_identity, true)
                 .with_context(|| format!("installing {}", identity_path.display()))
@@ -388,17 +404,14 @@ fn rekey(store: &Store, force: bool, quiet: bool) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// Whether a rotation must copy the current key to identity.old first. A copy
-/// already there is a rotation cut short after that step. Anything else may be
-/// another store's only key, so refuse rather than overwrite it.
-fn needs_preserving(
+/// identity.old may hold the current key: a rotation cut short after copying
+/// it. Anything else may be another store's only key, so refuse to rotate
+/// over it.
+fn check_old_key(
     current: &crypt::Identity,
     identity_path: &std::path::Path,
     old_path: &std::path::Path,
-) -> anyhow::Result<bool> {
-    if !old_path.exists() {
-        return Ok(true);
-    }
+) -> anyhow::Result<()> {
     let refusal = || {
         format!(
             "this store already uses {}; {} is kept for other stores. Run \
@@ -411,7 +424,7 @@ fn needs_preserving(
     if old.recipient() != current.recipient() {
         bail!("{}", refusal());
     }
-    Ok(false)
+    Ok(())
 }
 
 /// Held for a whole rekey, prompt included, so two stores cannot rotate the
@@ -468,13 +481,13 @@ fn move_store(
     force: bool,
     quiet: bool,
 ) -> anyhow::Result<ExitCode> {
-    let (from_path, to_path) = (from_path.display(), to_path.display());
+    let (from_name, to_name) = (from_path.display(), to_path.display());
     if !force {
         if !std::io::stdin().is_terminal() {
             bail!("refusing to rekey without --force when stdin is not a terminal");
         }
         if !tty::confirm(&format!(
-            "keyjar: re-encrypt the store from {from_path} to {to_path}? [y/N] "
+            "keyjar: re-encrypt the store from {from_name} to {to_name}? [y/N] "
         ))? {
             // Declining is not an error.
             return Ok(ExitCode::SUCCESS);
@@ -490,16 +503,18 @@ fn move_store(
                 Err(_) => Err(err),
             },
         },
-        || Ok(()),
+        // `to` may have been installed by a rekey killed before its directory
+        // sync. Entries must not reach disk ahead of their key.
+        || files::sync_parent(to_path).with_context(|| format!("syncing {to_name}")),
     )?;
     let entries = if count == 1 { "entry" } else { "entries" };
     notice(
         quiet,
-        format_args!("moved {count} {entries} from {from_path} to {to_path}"),
+        format_args!("moved {count} {entries} from {from_name} to {to_name}"),
     );
     notice(
         quiet,
-        format_args!("delete {from_path} once no other store needs it"),
+        format_args!("delete {from_name} once no other store needs it"),
     );
     Ok(ExitCode::SUCCESS)
 }

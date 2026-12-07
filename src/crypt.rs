@@ -85,17 +85,25 @@ pub(crate) fn load_or_create_identity(path: &Path) -> anyhow::Result<(Identity, 
 /// a file was moved by hand. A fresh key here would strand every entry that
 /// the leftover key still opens.
 fn refuse_beside_leftover_keys(path: &Path) -> anyhow::Result<()> {
-    for suffix in [".old", ".new"] {
-        let leftover = paths::identity_sibling(path, suffix);
-        if leftover.exists() {
-            bail!(
-                "no identity at {}, but {} exists; restore the identity or move {} aside \
-                 before keyjar creates a new one",
-                path.display(),
-                leftover.display(),
-                leftover.display()
-            );
-        }
+    // identity.new first: rekey knows how to finish what left it.
+    let new = paths::identity_sibling(path, ".new");
+    if new.exists() {
+        bail!(
+            "no identity at {}, but {} exists; run `keyjar rekey` to see how to finish \
+             the interrupted rekey",
+            path.display(),
+            new.display()
+        );
+    }
+    let old = paths::identity_sibling(path, ".old");
+    if old.exists() {
+        bail!(
+            "no identity at {}, but {} exists; restore the identity or move {} aside \
+             before keyjar creates a new one",
+            path.display(),
+            old.display(),
+            old.display()
+        );
     }
     Ok(())
 }
