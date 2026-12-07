@@ -2,8 +2,8 @@
 name = "keyjar"
 version = "0.2.0"
 edition = "2024"
-# Floor set by edition 2024.
-rust-version = "1.85"
+# Floor set by File::lock.
+rust-version = "1.89"
 license = "GPL-3.0-or-later"
 autolib = false
 publish = false

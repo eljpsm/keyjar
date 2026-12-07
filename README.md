@@ -89,6 +89,8 @@ across stores, so other stores stay on `identity.old`. Run
 `keyjar --store DIR rekey` in each of them to move it onto the current identity,
 then delete `identity.old`.
 
+An interrupted `rekey` finishes when run again. Only one `rekey` runs at a time.
+
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).

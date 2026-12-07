@@ -1,14 +1,13 @@
-//! Ciphertext files and store metadata. Entry writes are atomic. Store locks
-//! make bulk reads stable and bind every entry to one age recipient.
+//! Ciphertext files and store metadata. Entry writes are atomic and durable.
+//! Store locks make bulk reads stable and bind every entry to one age
+//! recipient.
 
 use anyhow::{Context, bail};
 use std::fs::{File, OpenOptions};
-use std::io::Write;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use crate::crypt::create_private_dirs;
+use crate::files::{create_private_dirs, write_private};
 use crate::name::{Name, Namespace};
 
 const SUFFIX: &str = ".age";
@@ -71,18 +70,10 @@ impl Store {
         let path = self.entry_path(name);
         let parent = path.parent().expect("entry paths always have a parent");
         create_private_dirs(parent).with_context(|| format!("creating {}", parent.display()))?;
-        // Write beside the entry and rename over it. A reader outside the lock
-        // (age, a backup job) sees the old bytes or the new ones, never half.
-        let mut file = tempfile::Builder::new()
-            .prefix(".keyjar-")
-            .permissions(std::fs::Permissions::from_mode(0o600))
-            .tempfile_in(parent)
-            .with_context(|| format!("creating temp file in {}", parent.display()))?;
-        file.write_all(ciphertext)?;
-        file.flush()?;
-        file.persist(&path)
-            .with_context(|| format!("writing {}", path.display()))?;
-        Ok(())
+        // Atomic, so a reader outside the lock (age, a backup job) never sees
+        // half an entry. Durable, so rekey's marker is never ahead of it.
+        write_private(&path, ciphertext, true)
+            .with_context(|| format!("writing {}", path.display()))
     }
 
     /// False means the entry did not exist. Empty parent directories are
@@ -267,10 +258,10 @@ impl Store {
                 let path = entry.path();
                 if entry.file_type()?.is_dir() {
                     stack.push(path);
-                } else if file_name.ends_with(SUFFIX) {
-                    if let Some(name) = self.name_of(&path) {
-                        names.push(name);
-                    }
+                } else if file_name.ends_with(SUFFIX)
+                    && let Some(name) = self.name_of(&path)
+                {
+                    names.push(name);
                 }
             }
         }
@@ -309,21 +300,12 @@ impl Store {
             .mode(0o600)
             .open(&path)
             .with_context(|| format!("opening store lock {}", path.display()))?;
-        let operation = match mode {
-            LockMode::Shared => libc::LOCK_SH,
-            LockMode::Exclusive => libc::LOCK_EX,
-        };
-        // flock blocks, so a signal can interrupt the wait. Retry on EINTR;
-        // anything else is a real failure.
-        loop {
-            if unsafe { libc::flock(file.as_raw_fd(), operation) } == 0 {
-                return Ok(StoreLock { _file: file });
-            }
-            let err = std::io::Error::last_os_error();
-            if err.kind() != std::io::ErrorKind::Interrupted {
-                return Err(err).with_context(|| format!("locking store {}", self.dir.display()));
-            }
+        match mode {
+            LockMode::Shared => file.lock_shared(),
+            LockMode::Exclusive => file.lock(),
         }
+        .with_context(|| format!("locking store {}", self.dir.display()))?;
+        Ok(StoreLock { _file: file })
     }
 
     /// The recipient this store is bound to, if a marker exists.
@@ -387,16 +369,8 @@ impl Store {
     /// lock; every other writer goes through bind_recipient's noclobber.
     fn write_marker_unlocked(&self, recipient: &str) -> anyhow::Result<()> {
         let path = self.dir.join(RECIPIENT_FILE);
-        let mut file = tempfile::Builder::new()
-            .prefix(".keyjar-")
-            .permissions(std::fs::Permissions::from_mode(0o600))
-            .tempfile_in(&self.dir)
-            .with_context(|| format!("creating temp file in {}", self.dir.display()))?;
-        writeln!(file, "{recipient}")?;
-        file.flush()?;
-        file.persist(&path)
-            .with_context(|| format!("writing {}", path.display()))?;
-        Ok(())
+        write_private(&path, format!("{recipient}\n").as_bytes(), true)
+            .with_context(|| format!("writing {}", path.display()))
     }
 
     /// Claim an empty store for this recipient, or confirm an existing claim.
@@ -411,19 +385,12 @@ impl Store {
         if !self.list_unlocked()?.is_empty() {
             bail!("store has entries but no recipient marker");
         }
-        let mut file = tempfile::Builder::new()
-            .prefix(".keyjar-")
-            .permissions(std::fs::Permissions::from_mode(0o600))
-            .tempfile_in(&self.dir)
-            .with_context(|| format!("creating temp file in {}", self.dir.display()))?;
-        writeln!(file, "{recipient}")?;
-        file.flush()?;
-        match file.persist_noclobber(&path) {
-            Ok(_) => Ok(()),
-            Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
+        match write_private(&path, format!("{recipient}\n").as_bytes(), false) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                 self.check_recipient(recipient)
             }
-            Err(err) => Err(err.error).with_context(|| format!("writing {}", path.display())),
+            Err(err) => Err(err).with_context(|| format!("writing {}", path.display())),
         }
     }
 }

@@ -6,14 +6,15 @@
 //! a new `Identity` variant plus `CURRENT` and `generate()`; `keyjar rekey`
 //! then migrates stores to it.
 
-use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
 use std::str::FromStr;
 
 use age::secrecy::{ExposeSecret, SecretString};
 use age::{pq, x25519};
 use anyhow::{Context, anyhow, bail};
+
+use crate::files;
+use crate::paths;
 
 /// The kind keyjar creates. rekey moves stores to it.
 pub(crate) const CURRENT: &str = "pq";
@@ -73,23 +74,50 @@ pub(crate) fn load_or_create_identity(path: &Path) -> anyhow::Result<(Identity, 
             Ok((identity, IdentitySource::Existed))
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            refuse_beside_leftover_keys(path)?;
             generate_identity(path).with_context(|| format!("creating identity {}", path.display()))
         }
         Err(err) => Err(err).with_context(|| format!("reading identity {}", path.display())),
     }
 }
 
+/// A missing identity next to a leftover key means a rekey was cut short or
+/// a file was moved by hand. A fresh key here would strand every entry that
+/// the leftover key still opens.
+fn refuse_beside_leftover_keys(path: &Path) -> anyhow::Result<()> {
+    for suffix in [".old", ".new"] {
+        let leftover = paths::identity_sibling(path, suffix);
+        if leftover.exists() {
+            bail!(
+                "no identity at {}, but {} exists; restore the identity or move {} aside \
+                 before keyjar creates a new one",
+                path.display(),
+                leftover.display(),
+                leftover.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// For reads. A missing identity cannot decrypt anything, so generating one
 /// here would only bury the real problem under a key-mismatch error.
 pub(crate) fn load_identity(path: &Path) -> anyhow::Result<Identity> {
-    let contents = std::fs::read_to_string(path)
-        .with_context(|| format!("no identity at {}", path.display()))?;
+    let contents = match std::fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            bail!("no identity at {}", path.display())
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("reading identity {}", path.display()));
+        }
+    };
     parse_identity(&contents).with_context(|| format!("reading identity {}", path.display()))
 }
 
 fn generate_identity(path: &Path) -> anyhow::Result<(Identity, IdentitySource)> {
     let identity = Identity::generate();
-    match write_identity_file(path, &identity) {
+    match write_identity_file(path, &identity, false) {
         Ok(()) => Ok((identity, IdentitySource::Created)),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             Ok((load_identity(path)?, IdentitySource::Existed))
@@ -98,33 +126,22 @@ fn generate_identity(path: &Path) -> anyhow::Result<(Identity, IdentitySource)> 
     }
 }
 
-/// Write an identity file atomically, 0600 from the first byte: the key must
-/// never be readable by others, not even between write and chmod. Refuses an
-/// existing file; the caller decides what one means.
-pub(crate) fn write_identity_file(path: &Path, identity: &Identity) -> std::io::Result<()> {
-    let Some(parent) = path.parent() else {
-        return Err(std::io::Error::other("identity path has no parent"));
-    };
-    create_private_dirs(parent)?;
-    let mut file = tempfile::Builder::new()
-        .prefix(".keyjar-")
-        .permissions(std::fs::Permissions::from_mode(0o600))
-        .tempfile_in(parent)?;
-    writeln!(file, "# created by keyjar")?;
-    writeln!(file, "# public key: {}", identity.recipient())?;
-    writeln!(file, "{}", identity.secret().expose_secret())?;
-    file.flush()?;
-    file.persist_noclobber(path)
-        .map(|_| ())
-        .map_err(|err| err.error)
-}
-
-/// Directories that hold key material are 0700. create_dir_all applies the
-/// mode only to directories it creates; existing ones are left alone.
-pub(crate) fn create_private_dirs(dir: &Path) -> std::io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true).mode(0o700);
-    builder.create(dir)
+/// Write an identity file durably. Without `overwrite` an existing file is
+/// refused; the caller decides what one means.
+pub(crate) fn write_identity_file(
+    path: &Path,
+    identity: &Identity,
+    overwrite: bool,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        files::create_private_dirs(parent)?;
+    }
+    let contents = format!(
+        "# created by keyjar\n# public key: {}\n{}\n",
+        identity.recipient(),
+        identity.secret().expose_secret()
+    );
+    files::write_private(path, contents.as_bytes(), overwrite)
 }
 
 /// Lines, `#` comments, first AGE-SECRET-KEY line wins. Hand-parsed to stay
