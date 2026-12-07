@@ -1,17 +1,13 @@
-//! Ciphertext files and store metadata. Entry writes are atomic. Store locks
-//! make bulk reads stable and bind every entry to one age recipient.
+//! Ciphertext files and store metadata. Entry writes are atomic and durable.
+//! Store locks make bulk reads stable and bind every entry to one age
+//! recipient.
 
-use std::fs::{File, OpenOptions};
-use std::io::Write;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
-use std::str::FromStr;
-
-use age::x25519;
 use anyhow::{Context, bail};
+use std::fs::{File, OpenOptions};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 
-use crate::crypt::create_private_dirs;
+use crate::files::{create_private_dirs, write_private};
 use crate::name::{Name, Namespace};
 
 const SUFFIX: &str = ".age";
@@ -46,11 +42,7 @@ impl Store {
 
     /// Read one ciphertext after checking that the selected identity belongs
     /// to this store.
-    pub(crate) fn read(
-        &self,
-        name: &Name,
-        recipient: &x25519::Recipient,
-    ) -> anyhow::Result<Option<Vec<u8>>> {
+    pub(crate) fn read(&self, name: &Name, recipient: &str) -> anyhow::Result<Option<Vec<u8>>> {
         if !self.dir.exists() {
             return Ok(None);
         }
@@ -64,7 +56,7 @@ impl Store {
     pub(crate) fn write(
         &self,
         name: &Name,
-        recipient: &x25519::Recipient,
+        recipient: &str,
         ciphertext: &[u8],
     ) -> anyhow::Result<()> {
         create_private_dirs(&self.dir)
@@ -78,18 +70,10 @@ impl Store {
         let path = self.entry_path(name);
         let parent = path.parent().expect("entry paths always have a parent");
         create_private_dirs(parent).with_context(|| format!("creating {}", parent.display()))?;
-        // Write beside the entry and rename over it. A reader outside the lock
-        // (age, a backup job) sees the old bytes or the new ones, never half.
-        let mut file = tempfile::Builder::new()
-            .prefix(".keyjar-")
-            .permissions(std::fs::Permissions::from_mode(0o600))
-            .tempfile_in(parent)
-            .with_context(|| format!("creating temp file in {}", parent.display()))?;
-        file.write_all(ciphertext)?;
-        file.flush()?;
-        file.persist(&path)
-            .with_context(|| format!("writing {}", path.display()))?;
-        Ok(())
+        // Atomic, so a reader outside the lock (age, a backup job) never sees
+        // half an entry. Durable, so rekey's marker is never ahead of it.
+        write_private(&path, ciphertext, true)
+            .with_context(|| format!("writing {}", path.display()))
     }
 
     /// False means the entry did not exist. Empty parent directories are
@@ -155,14 +139,14 @@ impl Store {
     /// `transform` maps each entry's ciphertext under `old` to ciphertext
     /// under `new`; every transform runs before anything is written, so a bad
     /// entry aborts with the store untouched. `checkpoint` runs between the
-    /// last transform and the first rewrite; the caller persists the new key
-    /// there, so at every crash point a key for every entry is on disk. The
-    /// marker is written last, which makes a finished-but-not-installed rekey
-    /// detectable from the outside.
+    /// last transform and the first rewrite; the caller makes the new key
+    /// durable there, so at every crash point a key for every entry is on
+    /// disk. The marker is written last, so a crash leaves it on `old` and the
+    /// caller can finish the move on a rerun.
     pub(crate) fn rekey(
         &self,
-        old: &x25519::Recipient,
-        new: &x25519::Recipient,
+        old: &str,
+        new: &str,
         transform: impl Fn(&Name, &[u8]) -> anyhow::Result<Vec<u8>>,
         checkpoint: impl FnOnce() -> anyhow::Result<()>,
     ) -> anyhow::Result<usize> {
@@ -229,7 +213,7 @@ impl Store {
     pub(crate) fn snapshot(
         &self,
         namespace: Option<&Namespace>,
-        recipient: &x25519::Recipient,
+        recipient: &str,
     ) -> anyhow::Result<Vec<(Name, Vec<u8>)>> {
         if !self.dir.exists() {
             return Ok(Vec::new());
@@ -274,10 +258,10 @@ impl Store {
                 let path = entry.path();
                 if entry.file_type()?.is_dir() {
                     stack.push(path);
-                } else if file_name.ends_with(SUFFIX) {
-                    if let Some(name) = self.name_of(&path) {
-                        names.push(name);
-                    }
+                } else if file_name.ends_with(SUFFIX)
+                    && let Some(name) = self.name_of(&path)
+                {
+                    names.push(name);
                 }
             }
         }
@@ -316,25 +300,16 @@ impl Store {
             .mode(0o600)
             .open(&path)
             .with_context(|| format!("opening store lock {}", path.display()))?;
-        let operation = match mode {
-            LockMode::Shared => libc::LOCK_SH,
-            LockMode::Exclusive => libc::LOCK_EX,
-        };
-        // flock blocks, so a signal can interrupt the wait. Retry on EINTR;
-        // anything else is a real failure.
-        loop {
-            if unsafe { libc::flock(file.as_raw_fd(), operation) } == 0 {
-                return Ok(StoreLock { _file: file });
-            }
-            let err = std::io::Error::last_os_error();
-            if err.kind() != std::io::ErrorKind::Interrupted {
-                return Err(err).with_context(|| format!("locking store {}", self.dir.display()));
-            }
+        match mode {
+            LockMode::Shared => file.lock_shared(),
+            LockMode::Exclusive => file.lock(),
         }
+        .with_context(|| format!("locking store {}", self.dir.display()))?;
+        Ok(StoreLock { _file: file })
     }
 
     /// The recipient this store is bound to, if a marker exists.
-    pub(crate) fn bound_recipient(&self) -> anyhow::Result<Option<x25519::Recipient>> {
+    pub(crate) fn bound_recipient(&self) -> anyhow::Result<Option<String>> {
         if !self.dir.exists() {
             return Ok(None);
         }
@@ -342,7 +317,7 @@ impl Store {
         self.read_marker()
     }
 
-    fn read_marker(&self) -> anyhow::Result<Option<x25519::Recipient>> {
+    fn read_marker(&self) -> anyhow::Result<Option<String>> {
         let path = self.dir.join(RECIPIENT_FILE);
         let contents = match std::fs::read_to_string(&path) {
             Ok(contents) => contents,
@@ -351,14 +326,13 @@ impl Store {
                 return Err(err).with_context(|| format!("reading {}", path.display()));
             }
         };
+        // Compared as a string, so the store never depends on key kinds. The
+        // prefix check still catches a marker that is not a recipient at all.
         let line = contents
             .strip_suffix('\n')
-            .filter(|line| !line.is_empty() && !line.contains('\n'))
+            .filter(|line| !line.contains('\n') && line.starts_with("age1"))
             .context("malformed store recipient marker")?;
-        let stored = x25519::Recipient::from_str(line)
-            .map_err(|e| anyhow::anyhow!(e))
-            .context("malformed store recipient marker")?;
-        Ok(Some(stored))
+        Ok(Some(line.to_owned()))
     }
 
     /// Reject an identity that does not own this store. Without the check a
@@ -368,10 +342,10 @@ impl Store {
     /// A missing marker over an empty store is the fresh case, and callers
     /// that go on to write bind it. A missing marker over entries means the
     /// store was tampered with or half copied, so refuse.
-    fn check_recipient(&self, recipient: &x25519::Recipient) -> anyhow::Result<()> {
+    fn check_recipient(&self, recipient: &str) -> anyhow::Result<()> {
         match self.read_marker()? {
-            Some(stored) if &stored == recipient => Ok(()),
-            Some(_) => bail!("selected identity does not match the store recipient"),
+            Some(stored) if stored == recipient => Ok(()),
+            Some(_) => Err(WrongIdentity.into()),
             None => {
                 if self.list_unlocked()?.is_empty() {
                     return Ok(());
@@ -393,25 +367,17 @@ impl Store {
 
     /// Overwrite the marker. Only rekey may do this, under the exclusive
     /// lock; every other writer goes through bind_recipient's noclobber.
-    fn write_marker_unlocked(&self, recipient: &x25519::Recipient) -> anyhow::Result<()> {
+    fn write_marker_unlocked(&self, recipient: &str) -> anyhow::Result<()> {
         let path = self.dir.join(RECIPIENT_FILE);
-        let mut file = tempfile::Builder::new()
-            .prefix(".keyjar-")
-            .permissions(std::fs::Permissions::from_mode(0o600))
-            .tempfile_in(&self.dir)
-            .with_context(|| format!("creating temp file in {}", self.dir.display()))?;
-        writeln!(file, "{recipient}")?;
-        file.flush()?;
-        file.persist(&path)
-            .with_context(|| format!("writing {}", path.display()))?;
-        Ok(())
+        write_private(&path, format!("{recipient}\n").as_bytes(), true)
+            .with_context(|| format!("writing {}", path.display()))
     }
 
     /// Claim an empty store for this recipient, or confirm an existing claim.
     /// The exclusive lock already serializes writers; persist_noclobber is the
     /// backstop for where flock does not (a store on a network filesystem).
     /// Either way the loser rechecks instead of overwriting the marker.
-    fn bind_recipient(&self, recipient: &x25519::Recipient) -> anyhow::Result<()> {
+    fn bind_recipient(&self, recipient: &str) -> anyhow::Result<()> {
         let path = self.dir.join(RECIPIENT_FILE);
         if path.exists() {
             return self.check_recipient(recipient);
@@ -419,22 +385,28 @@ impl Store {
         if !self.list_unlocked()?.is_empty() {
             bail!("store has entries but no recipient marker");
         }
-        let mut file = tempfile::Builder::new()
-            .prefix(".keyjar-")
-            .permissions(std::fs::Permissions::from_mode(0o600))
-            .tempfile_in(&self.dir)
-            .with_context(|| format!("creating temp file in {}", self.dir.display()))?;
-        writeln!(file, "{recipient}")?;
-        file.flush()?;
-        match file.persist_noclobber(&path) {
-            Ok(_) => Ok(()),
-            Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
+        match write_private(&path, format!("{recipient}\n").as_bytes(), false) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                 self.check_recipient(recipient)
             }
-            Err(err) => Err(err.error).with_context(|| format!("writing {}", path.display())),
+            Err(err) => Err(err).with_context(|| format!("writing {}", path.display())),
         }
     }
 }
+
+/// The selected identity does not own this store. Typed so the caller can
+/// look for the key that does and say so.
+#[derive(Debug)]
+pub(crate) struct WrongIdentity;
+
+impl std::fmt::Display for WrongIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("selected identity does not match the store recipient")
+    }
+}
+
+impl std::error::Error for WrongIdentity {}
 
 enum LockMode {
     Shared,
@@ -468,8 +440,8 @@ mod tests {
         values.iter().map(|value| name(value)).collect()
     }
 
-    fn recipient() -> x25519::Recipient {
-        x25519::Identity::generate().to_public()
+    fn recipient() -> String {
+        crate::crypt::Identity::generate().recipient()
     }
 
     #[test]

@@ -19,6 +19,7 @@ mod app;
 mod cli;
 mod crypt;
 mod edit;
+mod files;
 mod name;
 mod paths;
 mod store;

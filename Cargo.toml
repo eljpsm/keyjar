@@ -1,9 +1,9 @@
 [package]
 name = "keyjar"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-# Floor set by edition 2024.
-rust-version = "1.85"
+# Floor set by File::lock.
+rust-version = "1.89"
 license = "GPL-3.0-or-later"
 autolib = false
 publish = false
@@ -11,7 +11,7 @@ description = "A minimal CLI stash for API keys and small secrets, built for she
 repository = "https://github.com/eljpsm/keyjar"
 
 [dependencies]
-age = "0.12"
+age = "0.13"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"

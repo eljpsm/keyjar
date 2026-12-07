@@ -70,22 +70,26 @@ with `_`. A prefix is stripped first, so `work/aws-access-key` becomes
 Entries are individual [age](https://age-encryption.org) encrypted files under
 `$XDG_DATA_HOME/keyjar` (override with `KEYJAR_STORE` or `--store`). The key is
 generated on first use at `$XDG_CONFIG_HOME/keyjar/identity` (override with
-`KEYJAR_IDENTITY`).
+`KEYJAR_IDENTITY`). New keys are post-quantum (`AGE-SECRET-KEY-PQ-1...`).
 
 It is a standard age identity, so `age -d -i ~/.config/keyjar/identity FILE.age`
-also works. A store belongs to the identity that first wrote to it. Copy the
-directory whole to move or back it up.
-
-`rekey` keeps the previous key at `identity.old`; delete it once nothing needs
-it. The identity is shared across stores, so `rekey` rotates only the selected
-store and any other store keeps working through `identity.old`. An interrupted
-rekey leaves `identity.new` behind. keyjar refuses another rekey until it is
-resolved and says how, and `age -d -i identity -i identity.new FILE.age`
-decrypts any entry in the meantime.
+also works with an age or rage release that supports post-quantum keys. A store
+belongs to the identity that first wrote to it. Copy the directory whole to move
+or back it up.
 
 > [!WARNING]
 > Secret values are encrypted. Entry names, directory structure, file sizes, and
 > change history are not.
+
+### Re-encryption
+
+`rekey` re-encrypts the store to a fresh key of the kind keyjar currently
+creates, and keeps the previous key at `identity.old`. The identity is shared
+across stores, so other stores stay on `identity.old`. Run
+`keyjar --store DIR rekey` in each of them to move it onto the current identity,
+then delete `identity.old`.
+
+An interrupted `rekey` finishes when run again. Only one `rekey` runs at a time.
 
 ## License
 

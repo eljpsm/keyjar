@@ -67,15 +67,13 @@ fn edit_with_editor_in(
 /// unset, relative, or unwritable, since failing the edit outright would be
 /// worse than the weaker location.
 fn workspace(xdg_runtime: Option<OsString>) -> anyhow::Result<tempfile::TempDir> {
-    if let Some(runtime) = xdg_runtime.map(std::path::PathBuf::from) {
-        if runtime.is_absolute() {
-            if let Ok(workspace) = tempfile::Builder::new()
-                .prefix("keyjar-")
-                .tempdir_in(runtime)
-            {
-                return Ok(workspace);
-            }
-        }
+    if let Some(runtime) = xdg_runtime.map(std::path::PathBuf::from)
+        && runtime.is_absolute()
+        && let Ok(workspace) = tempfile::Builder::new()
+            .prefix("keyjar-")
+            .tempdir_in(runtime)
+    {
+        return Ok(workspace);
     }
     tempfile::Builder::new()
         .prefix("keyjar-")
