@@ -667,6 +667,9 @@ fn rekey_round_trips_and_replaces_the_identity() {
         "{}",
         stderr(&out)
     );
+    // A post-quantum public key is about 2,000 characters; it lives in the
+    // identity file, not in the output.
+    assert!(!stderr(&out).contains("public key"), "{}", stderr(&out));
 
     // The whole key ring rotated: new key installed, old key kept, no .new.
     let after_identity = std::fs::read_to_string(&identity).unwrap();
@@ -960,7 +963,9 @@ fn rekey_moves_a_store_left_on_identity_old_onto_the_current_identity() {
     let out = jar.run_in(&other, &["get", "b"]);
     assert_eq!(code(&out), 1);
     assert!(
-        stderr(&out).contains("still on") && stderr(&out).contains("keyjar rekey"),
+        stderr(&out).contains("still on")
+            && stderr(&out).contains("keyjar rekey")
+            && !stderr(&out).contains("does not match"),
         "{}",
         stderr(&out)
     );
@@ -1098,7 +1103,11 @@ fn a_rotation_cut_short_after_preserving_the_old_key_finishes_on_rerun() {
     // Done: a rerun must not rotate a second time over identity.old.
     let out = jar.run(&["rekey", "-f"]);
     assert_eq!(code(&out), 1);
-    assert!(stderr(&out).contains("already uses"), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("is from the last rekey"),
+        "{}",
+        stderr(&out)
+    );
 }
 
 #[test]

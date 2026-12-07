@@ -54,8 +54,8 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
 }
 
 /// After another store rotates, this one is left on identity.old and every
-/// command fails with a bare mismatch. Name the fix instead. Any failure while
-/// looking returns the original error unchanged.
+/// command fails with a bare mismatch. Replace it with the fix. Any failure
+/// while looking returns the original error unchanged.
 fn explain_wrong_identity(store: &Store, err: anyhow::Error) -> anyhow::Error {
     if !err.is::<WrongIdentity>() {
         return err;
@@ -68,11 +68,10 @@ fn explain_wrong_identity(store: &Store, err: anyhow::Error) -> anyhow::Error {
     };
     let old_path = paths::identity_sibling(&path, ".old");
     match left_behind(store, &current, &old_path) {
-        Ok(Some(_)) => err.context(format!(
-            "this store is still on {}; run `keyjar rekey` on it to move it onto {}",
-            old_path.display(),
-            path.display()
-        )),
+        Ok(Some(_)) => anyhow::anyhow!(
+            "this store is still on {}; run `keyjar rekey` to move it onto the current identity",
+            old_path.display()
+        ),
         Ok(None) => err,
         Err(cause) => err.context(format!("{cause:#}")),
     }
@@ -345,7 +344,7 @@ fn rekey(store: &Store, force: bool, quiet: bool) -> anyhow::Result<ExitCode> {
     // Refuse before the prompt; the checkpoint checks again, since identity.old
     // can change while the prompt waits.
     if old_path.exists() {
-        check_old_key(&old_identity, &identity_path, &old_path)?;
+        check_old_key(&old_identity, &old_path)?;
     }
     // Rekeying from an older kind is the migration to the current one. Say so.
     let migration = (!old_identity.is_current())
@@ -377,7 +376,7 @@ fn rekey(store: &Store, force: bool, quiet: bool) -> anyhow::Result<ExitCode> {
                 Ok(()) => {}
                 // A copy from a rotation cut short after this step.
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    check_old_key(&old_identity, &identity_path, &old_path)?;
+                    check_old_key(&old_identity, &old_path)?;
                 }
                 Err(err) => {
                     return Err(err).with_context(|| format!("writing {}", old_path.display()));
@@ -391,12 +390,8 @@ fn rekey(store: &Store, force: bool, quiet: bool) -> anyhow::Result<ExitCode> {
     notice(quiet, format_args!("rekeyed {count} {entries}{migration}"));
     notice(
         quiet,
-        format_args!("new public key: {}", new_identity.recipient()),
-    );
-    notice(
-        quiet,
         format_args!(
-            "previous key kept at {}; run `keyjar --store DIR rekey` for any other \
+            "previous key kept at {}; run `keyjar --store DIR rekey` in any other \
              store, then delete it",
             old_path.display()
         ),
@@ -407,16 +402,11 @@ fn rekey(store: &Store, force: bool, quiet: bool) -> anyhow::Result<ExitCode> {
 /// identity.old may hold the current key: a rotation cut short after copying
 /// it. Anything else may be another store's only key, so refuse to rotate
 /// over it.
-fn check_old_key(
-    current: &crypt::Identity,
-    identity_path: &std::path::Path,
-    old_path: &std::path::Path,
-) -> anyhow::Result<()> {
+fn check_old_key(current: &crypt::Identity, old_path: &std::path::Path) -> anyhow::Result<()> {
     let refusal = || {
         format!(
-            "this store already uses {}; {} is kept for other stores. Run \
-             `keyjar --store DIR rekey` in each, then delete it to rotate again",
-            identity_path.display(),
+            "{} is from the last rekey. If no other store uses it, delete it and \
+             rerun; otherwise run `keyjar --store DIR rekey` in each store first",
             old_path.display()
         )
     };
