@@ -1,14 +1,62 @@
 //! age identity handling and encrypt/decrypt. The identity file uses the
-//! standard age format so `age` and `rage` can read the store directly.
+//! standard age format so `age` and `rage` can read the store directly. A
+//! post-quantum identity needs an age or rage release that supports it.
+//!
+//! This is the only module that names age key types. Moving to a new kind is
+//! a new `Identity` variant plus `CURRENT` and `generate()`; `keyjar rekey`
+//! then migrates stores to it.
 
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
 use std::str::FromStr;
 
-use age::secrecy::ExposeSecret;
-use age::x25519;
+use age::secrecy::{ExposeSecret, SecretString};
+use age::{pq, x25519};
 use anyhow::{Context, anyhow, bail};
+
+/// The kind keyjar creates. rekey moves stores to it.
+pub(crate) const CURRENT: &str = "pq";
+
+/// Every kind keyjar can read. Kinds other than `CURRENT` stay readable so
+/// existing stores keep working until `keyjar rekey` moves them.
+pub(crate) enum Identity {
+    X25519(x25519::Identity),
+    Pq(pq::Identity),
+}
+
+impl Identity {
+    /// Must produce the `CURRENT` kind.
+    pub(crate) fn generate() -> Self {
+        Identity::Pq(pq::Identity::generate())
+    }
+
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Identity::X25519(_) => "x25519",
+            Identity::Pq(_) => "pq",
+        }
+    }
+
+    pub(crate) fn is_current(&self) -> bool {
+        self.kind() == CURRENT
+    }
+
+    /// The public recipient string, as stored in a store's marker.
+    pub(crate) fn recipient(&self) -> String {
+        match self {
+            Identity::X25519(identity) => identity.to_public().to_string(),
+            Identity::Pq(identity) => identity.to_public().to_string(),
+        }
+    }
+
+    fn secret(&self) -> SecretString {
+        match self {
+            Identity::X25519(identity) => identity.to_string(),
+            Identity::Pq(identity) => identity.to_string(),
+        }
+    }
+}
 
 pub(crate) enum IdentitySource {
     Created,
@@ -17,9 +65,7 @@ pub(crate) enum IdentitySource {
 
 /// Load the identity, generating one on first use. The caller reports
 /// creation to the user; this module never prints.
-pub(crate) fn load_or_create_identity(
-    path: &Path,
-) -> anyhow::Result<(x25519::Identity, IdentitySource)> {
+pub(crate) fn load_or_create_identity(path: &Path) -> anyhow::Result<(Identity, IdentitySource)> {
     match std::fs::read_to_string(path) {
         Ok(contents) => {
             let identity = parse_identity(&contents)
@@ -35,14 +81,14 @@ pub(crate) fn load_or_create_identity(
 
 /// For reads. A missing identity cannot decrypt anything, so generating one
 /// here would only bury the real problem under a key-mismatch error.
-pub(crate) fn load_identity(path: &Path) -> anyhow::Result<x25519::Identity> {
+pub(crate) fn load_identity(path: &Path) -> anyhow::Result<Identity> {
     let contents = std::fs::read_to_string(path)
         .with_context(|| format!("no identity at {}", path.display()))?;
     parse_identity(&contents).with_context(|| format!("reading identity {}", path.display()))
 }
 
-fn generate_identity(path: &Path) -> anyhow::Result<(x25519::Identity, IdentitySource)> {
-    let identity = x25519::Identity::generate();
+fn generate_identity(path: &Path) -> anyhow::Result<(Identity, IdentitySource)> {
+    let identity = Identity::generate();
     match write_identity_file(path, &identity) {
         Ok(()) => Ok((identity, IdentitySource::Created)),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -55,7 +101,7 @@ fn generate_identity(path: &Path) -> anyhow::Result<(x25519::Identity, IdentityS
 /// Write an identity file atomically, 0600 from the first byte: the key must
 /// never be readable by others, not even between write and chmod. Refuses an
 /// existing file; the caller decides what one means.
-pub(crate) fn write_identity_file(path: &Path, identity: &x25519::Identity) -> std::io::Result<()> {
+pub(crate) fn write_identity_file(path: &Path, identity: &Identity) -> std::io::Result<()> {
     let Some(parent) = path.parent() else {
         return Err(std::io::Error::other("identity path has no parent"));
     };
@@ -65,8 +111,8 @@ pub(crate) fn write_identity_file(path: &Path, identity: &x25519::Identity) -> s
         .permissions(std::fs::Permissions::from_mode(0o600))
         .tempfile_in(parent)?;
     writeln!(file, "# created by keyjar")?;
-    writeln!(file, "# public key: {}", identity.to_public())?;
-    writeln!(file, "{}", identity.to_string().expose_secret())?;
+    writeln!(file, "# public key: {}", identity.recipient())?;
+    writeln!(file, "{}", identity.secret().expose_secret())?;
     file.flush()?;
     file.persist_noclobber(path)
         .map(|_| ())
@@ -83,24 +129,43 @@ pub(crate) fn create_private_dirs(dir: &Path) -> std::io::Result<()> {
 
 /// Lines, `#` comments, first AGE-SECRET-KEY line wins. Hand-parsed to stay
 /// compatible with rage-keygen output without pulling in age's identity-file
-/// machinery.
-fn parse_identity(contents: &str) -> anyhow::Result<x25519::Identity> {
+/// machinery. The prefix picks the kind, so a damaged key reports an error
+/// for its own kind rather than another's.
+fn parse_identity(contents: &str) -> anyhow::Result<Identity> {
     for line in contents.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        return x25519::Identity::from_str(line).map_err(|e| anyhow!(e));
+        return if line.starts_with("AGE-SECRET-KEY-PQ-") {
+            pq::Identity::from_str(line)
+                .map(Identity::Pq)
+                .map_err(|e| anyhow!(e))
+        } else if line.starts_with("AGE-SECRET-KEY-1") {
+            x25519::Identity::from_str(line)
+                .map(Identity::X25519)
+                .map_err(|e| anyhow!(e))
+        } else {
+            bail!("unsupported identity type")
+        };
     }
     bail!("no identity line found");
 }
 
-pub(crate) fn encrypt(identity: &x25519::Identity, plaintext: &[u8]) -> anyhow::Result<Vec<u8>> {
-    age::encrypt(&identity.to_public(), plaintext).context("encrypting")
+pub(crate) fn encrypt(identity: &Identity, plaintext: &[u8]) -> anyhow::Result<Vec<u8>> {
+    match identity {
+        Identity::X25519(identity) => age::encrypt(&identity.to_public(), plaintext),
+        Identity::Pq(identity) => age::encrypt(&identity.to_public(), plaintext),
+    }
+    .context("encrypting")
 }
 
-pub(crate) fn decrypt(identity: &x25519::Identity, ciphertext: &[u8]) -> anyhow::Result<Vec<u8>> {
-    age::decrypt(identity, ciphertext).context("decrypting")
+pub(crate) fn decrypt(identity: &Identity, ciphertext: &[u8]) -> anyhow::Result<Vec<u8>> {
+    match identity {
+        Identity::X25519(identity) => age::decrypt(identity, ciphertext),
+        Identity::Pq(identity) => age::decrypt(identity, ciphertext),
+    }
+    .context("decrypting")
 }
 
 #[cfg(test)]
@@ -138,15 +203,40 @@ mod tests {
     // its files unchanged.
     #[test]
     fn parsing_skips_comments_and_blank_lines() {
-        let identity = x25519::Identity::generate();
+        let identity = Identity::generate();
         let contents = format!(
             "# comment\n\n# public key: {}\n{}\n",
-            identity.to_public(),
-            identity.to_string().expose_secret()
+            identity.recipient(),
+            identity.secret().expose_secret()
         );
         let parsed = parse_identity(&contents).unwrap();
+        assert!(parsed.is_current());
         let ciphertext = encrypt(&parsed, b"x").unwrap();
         assert_eq!(decrypt(&identity, &ciphertext).unwrap(), b"x");
+    }
+
+    // age's own x25519 test key. Fixed rather than generated because
+    // generating x25519 keys is deprecated.
+    const X25519_KEY: &str =
+        "AGE-SECRET-KEY-1GQ9778VQXMMJVE8SK7J6VT8UJ4HDQAJUVSFCWCM02D8GEWQ72PVQ2Y5J33";
+    const X25519_RECIPIENT: &str = "age1t7rxyev2z3rw82stdlrrepyc39nvn86l5078zqkf5uasdy86jp6svpy7pa";
+
+    // Identities from keyjar 0.1 must keep working until rekeyed.
+    #[test]
+    fn an_x25519_identity_parses_and_round_trips() {
+        let identity = parse_identity(&format!("{X25519_KEY}\n")).unwrap();
+        assert_eq!(identity.kind(), "x25519");
+        assert!(!identity.is_current());
+        assert_eq!(identity.recipient(), X25519_RECIPIENT);
+        let ciphertext = encrypt(&identity, b"x").unwrap();
+        assert_eq!(decrypt(&identity, &ciphertext).unwrap(), b"x");
+    }
+
+    #[test]
+    fn a_generated_identity_is_the_current_kind() {
+        let identity = Identity::generate();
+        assert_eq!(identity.kind(), CURRENT);
+        assert!(identity.recipient().starts_with("age1pq1"));
     }
 
     #[test]
@@ -154,12 +244,22 @@ mod tests {
         assert!(parse_identity("").is_err());
         assert!(parse_identity("# only comments\n").is_err());
         assert!(parse_identity("AGE-SECRET-KEY-NOT-A-KEY").is_err());
+        assert!(parse_identity("AGE-SECRET-KEY-1NOTAKEY").is_err());
+        assert!(parse_identity("AGE-SECRET-KEY-PQ-1NOTAKEY").is_err());
+    }
+
+    #[test]
+    fn an_unknown_key_kind_is_an_error() {
+        let Err(err) = parse_identity("AGE-PLUGIN-YUBIKEY-1XYZ\n") else {
+            panic!("a plugin identity parsed");
+        };
+        assert!(err.to_string().contains("unsupported"), "{err:#}");
     }
 
     #[test]
     fn decrypting_with_the_wrong_identity_fails() {
-        let a = x25519::Identity::generate();
-        let b = x25519::Identity::generate();
+        let a = Identity::generate();
+        let b = Identity::generate();
         let ciphertext = encrypt(&a, b"secret").unwrap();
         assert!(decrypt(&b, &ciphertext).is_err());
     }
@@ -188,11 +288,11 @@ mod tests {
             .map(|thread| thread.join().unwrap())
             .collect();
 
-        let public = identities[0].0.to_public().to_string();
+        let public = identities[0].0.recipient();
         assert!(
             identities
                 .iter()
-                .all(|(identity, _)| identity.to_public().to_string() == public)
+                .all(|(identity, _)| identity.recipient() == public)
         );
         assert_eq!(
             identities

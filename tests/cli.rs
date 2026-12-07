@@ -286,7 +286,7 @@ fn the_identity_appears_private_and_age_compatible() {
 
     let identity = jar.home.join("config/keyjar/identity");
     let contents = std::fs::read_to_string(&identity).unwrap();
-    assert!(contents.contains("AGE-SECRET-KEY-1"), "{contents}");
+    assert!(contents.contains("AGE-SECRET-KEY-PQ-1"), "{contents}");
     assert_eq!(identity.metadata().unwrap().mode() & 0o777, 0o600);
     let public = contents
         .lines()
@@ -608,7 +608,7 @@ fn a_store_rejects_a_different_identity() {
 
     let jar = Sandbox::new();
     jar.set("first", b"one\n");
-    let other = age::x25519::Identity::generate();
+    let other = age::pq::Identity::generate();
     let other_path = jar.home.join("other-identity");
     std::fs::write(
         &other_path,
@@ -807,7 +807,7 @@ fn a_leftover_new_identity_blocks_rekey() {
 
     // A .new matching the marker means the rotation finished and only the
     // file swap remains; the advice must say exactly that.
-    let done = age::x25519::Identity::generate();
+    let done = age::pq::Identity::generate();
     std::fs::write(&new_path, format!("{}\n", done.to_string().expose_secret())).unwrap();
     std::fs::write(
         jar.store_dir().join(".keyjar-recipient"),
@@ -830,8 +830,222 @@ fn a_leftover_old_identity_blocks_rekey() {
     let out = jar.run(&["rekey", "-f"]);
     assert_eq!(code(&out), 1);
     assert!(stderr(&out).contains("identity.old"), "{}", stderr(&out));
+    // Another store may still need that key, so the advice must show how to
+    // move it rather than only telling the user to delete it.
+    assert!(
+        stderr(&out).contains("--store DIR rekey"),
+        "{}",
+        stderr(&out)
+    );
     assert_eq!(std::fs::read_to_string(&identity).unwrap(), before);
     assert_eq!(jar.run(&["get", "k"]).stdout, b"v");
+}
+
+// age's own x25519 test key, standing in for an identity from keyjar 0.1.
+// Fixed rather than generated because generating x25519 keys is deprecated.
+const X25519_KEY: &str =
+    "AGE-SECRET-KEY-1GQ9778VQXMMJVE8SK7J6VT8UJ4HDQAJUVSFCWCM02D8GEWQ72PVQ2Y5J33";
+
+fn use_x25519_identity(jar: &Sandbox) {
+    let identity = identity_path(jar);
+    std::fs::create_dir_all(identity.parent().unwrap()).unwrap();
+    std::fs::write(&identity, format!("{X25519_KEY}\n")).unwrap();
+}
+
+#[test]
+fn rekey_migrates_an_x25519_store_to_pq() {
+    let jar = Sandbox::new();
+    use_x25519_identity(&jar);
+    let out = jar.run_with_stdin(&["set", "openai"], b"sk-1\n");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stderr(&out).contains("keyjar rekey"), "{}", stderr(&out));
+    jar.set("work/aws", b"AKIA\n");
+    let out = jar.run(&["get", "openai"]);
+    assert_eq!(out.stdout, b"sk-1");
+    assert!(
+        stderr(&out).contains("identity is x25519"),
+        "{}",
+        stderr(&out)
+    );
+
+    let out = jar.run(&["rekey", "-f"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("rekeyed 2 entries from x25519 to pq"),
+        "{}",
+        stderr(&out)
+    );
+
+    let identity = std::fs::read_to_string(identity_path(&jar)).unwrap();
+    assert!(identity.contains("AGE-SECRET-KEY-PQ-1"), "{identity}");
+    let marker = std::fs::read_to_string(jar.store_dir().join(".keyjar-recipient")).unwrap();
+    assert!(marker.starts_with("age1pq1"), "{marker}");
+    let old = std::fs::read_to_string(jar.home.join("config/keyjar/identity.old")).unwrap();
+    assert!(old.contains(X25519_KEY), "{old}");
+
+    let out = jar.run(&["get", "openai"]);
+    assert_eq!(out.stdout, b"sk-1");
+    assert!(out.stderr.is_empty(), "{}", stderr(&out));
+    assert_eq!(jar.run(&["get", "work/aws"]).stdout, b"AKIA");
+}
+
+// The marker is written last, so a pq marker over an x25519 identity with a
+// pq identity.new means the migration finished and only the swap remains.
+#[test]
+fn an_interrupted_migration_is_detected_as_finished() {
+    use age::secrecy::ExposeSecret;
+
+    let jar = Sandbox::new();
+    use_x25519_identity(&jar);
+    jar.set("k", b"v\n");
+    let done = age::pq::Identity::generate();
+    std::fs::write(
+        jar.home.join("config/keyjar/identity.new"),
+        format!("{}\n", done.to_string().expose_secret()),
+    )
+    .unwrap();
+    std::fs::write(
+        jar.store_dir().join(".keyjar-recipient"),
+        format!("{}\n", done.to_public()),
+    )
+    .unwrap();
+
+    let out = jar.run(&["rekey", "-f"]);
+    assert_eq!(code(&out), 1);
+    assert!(stderr(&out).contains("finish it"), "{}", stderr(&out));
+}
+
+impl Sandbox {
+    fn run_in(&self, store: &Path, args: &[&str]) -> Output {
+        self.command(args)
+            .env("KEYJAR_STORE", store)
+            .output()
+            .unwrap()
+    }
+
+    fn set_in(&self, store: &Path, name: &str, value: &[u8]) {
+        let out = self
+            .command(&["set", name])
+            .env("KEYJAR_STORE", store)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                child.stdin.take().unwrap().write_all(value)?;
+                child.wait_with_output()
+            })
+            .unwrap();
+        assert!(out.status.success(), "set {name}: {}", stderr(&out));
+    }
+}
+
+// Every store shares one identity, so rotating one leaves the rest on
+// identity.old. rekey in those stores must move them onto the current
+// identity, not mint yet another key.
+#[test]
+fn rekey_moves_a_store_left_on_identity_old_onto_the_current_identity() {
+    let jar = Sandbox::new();
+    use_x25519_identity(&jar);
+    let other = jar.home.join("other-store");
+    jar.set("a", b"one\n");
+    jar.set_in(&other, "b", b"two\n");
+
+    let out = jar.run(&["rekey", "-f"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let identity = std::fs::read_to_string(identity_path(&jar)).unwrap();
+    let old_path = jar.home.join("config/keyjar/identity.old");
+    let old = std::fs::read_to_string(&old_path).unwrap();
+    // Until it moves, the other store fails and says how to fix it.
+    let out = jar.run_in(&other, &["get", "b"]);
+    assert_eq!(code(&out), 1);
+    assert!(
+        stderr(&out).contains("still on") && stderr(&out).contains("keyjar rekey"),
+        "{}",
+        stderr(&out)
+    );
+
+    let out = jar.run_in(&other, &["rekey", "-f"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(stderr(&out).contains("moved 1 entry"), "{}", stderr(&out));
+    // Neither key file changed: the store moved, nothing rotated.
+    assert_eq!(
+        std::fs::read_to_string(identity_path(&jar)).unwrap(),
+        identity
+    );
+    assert_eq!(std::fs::read_to_string(&old_path).unwrap(), old);
+    assert_eq!(
+        std::fs::read_to_string(other.join(".keyjar-recipient")).unwrap(),
+        std::fs::read_to_string(jar.store_dir().join(".keyjar-recipient")).unwrap()
+    );
+
+    // Nothing needs identity.old now, and rotation works again.
+    std::fs::remove_file(&old_path).unwrap();
+    assert_eq!(jar.run_in(&other, &["get", "b"]).stdout, b"two");
+    assert_eq!(jar.run(&["get", "a"]).stdout, b"one");
+    let out = jar.run(&["rekey", "-f"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+}
+
+// A crash part way through a move leaves some entries on each key and the
+// marker on the old one. Rerunning must finish the job.
+#[test]
+fn an_interrupted_move_finishes_on_rerun() {
+    let jar = Sandbox::new();
+    use_x25519_identity(&jar);
+    let other = jar.home.join("other-store");
+    jar.set("a", b"one\n");
+    jar.set_in(&other, "moved", b"two\n");
+    jar.set_in(&other, "pending", b"three\n");
+    assert_eq!(code(&jar.run(&["rekey", "-f"])), 0);
+
+    // Fake the half-moved entry with ciphertext for the current identity.
+    let scratch = jar.home.join("scratch-store");
+    jar.set_in(&scratch, "moved", b"two\n");
+    std::fs::copy(scratch.join("moved.age"), other.join("moved.age")).unwrap();
+
+    let out = jar.run_in(&other, &["rekey", "-f"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(stderr(&out).contains("moved 2 entries"), "{}", stderr(&out));
+    assert_eq!(jar.run_in(&other, &["get", "moved"]).stdout, b"two");
+    assert_eq!(jar.run_in(&other, &["get", "pending"]).stdout, b"three");
+}
+
+// The other store may depend on identity.old, so an unreadable one must be
+// reported, never answered with advice to delete it.
+#[test]
+fn an_unreadable_identity_old_is_reported_not_skipped() {
+    let jar = Sandbox::new();
+    use_x25519_identity(&jar);
+    let other = jar.home.join("other-store");
+    jar.set("a", b"one\n");
+    jar.set_in(&other, "b", b"two\n");
+    assert_eq!(code(&jar.run(&["rekey", "-f"])), 0);
+    // The key the other store needs is gone; a stray file sits in its place.
+    let old_path = jar.home.join("config/keyjar/identity.old");
+    std::fs::write(&old_path, "x").unwrap();
+
+    let out = jar.run_in(&other, &["rekey", "-f"]);
+    assert_eq!(code(&out), 1);
+    assert!(stderr(&out).contains("identity.old"), "{}", stderr(&out));
+    assert!(!stderr(&out).contains("delete"), "{}", stderr(&out));
+    assert_eq!(std::fs::read_to_string(&old_path).unwrap(), "x");
+
+    let out = jar.run_in(&other, &["get", "b"]);
+    assert_eq!(code(&out), 1);
+    assert!(stderr(&out).contains("identity.old"), "{}", stderr(&out));
+}
+
+#[test]
+fn quiet_silences_the_rekey_suggestion() {
+    let jar = Sandbox::new();
+    use_x25519_identity(&jar);
+    let out = jar.run_with_stdin(&["-q", "set", "k"], b"v\n");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(out.stderr.is_empty(), "{}", stderr(&out));
+    let out = jar.run(&["-q", "get", "k"]);
+    assert_eq!(out.stdout, b"v");
+    assert!(out.stderr.is_empty(), "{}", stderr(&out));
 }
 
 // Run as `sh SCRIPT` so exec never targets the freshly written file; a
