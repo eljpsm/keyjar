@@ -1396,6 +1396,106 @@ fn an_unchanged_edit_does_not_replace_the_ciphertext() {
     assert_eq!(std::fs::read(path).unwrap(), before);
 }
 
+// Editors end a file with a newline. A key stored without one must not gain
+// it, and a value stored with one must keep it.
+#[test]
+fn edit_keeps_the_final_newline_as_it_was() {
+    let jar = Sandbox::new();
+    jar.set("key", b"one\n");
+    let out = jar.run_with_stdin(&["set", "-m", "note"], b"one\n");
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    for (script, key, note) in [
+        ("echo one > \"$1\"", &b"one"[..], &b"one\n"[..]),
+        ("echo two > \"$1\"", b"two", b"two\n"),
+    ] {
+        let editor = fake_editor(jar.home.as_path(), "editor", script);
+        for (name, expected) in [("key", key), ("note", note)] {
+            let out = jar
+                .command(&["edit", name])
+                .env("EDITOR", &editor)
+                .output()
+                .unwrap();
+            assert_eq!(code(&out), 0, "{}", stderr(&out));
+            assert_eq!(jar.run(&["get", name]).stdout, expected);
+        }
+    }
+}
+
+#[test]
+fn edit_survives_a_rekey_while_the_editor_is_open() {
+    let jar = Sandbox::new();
+    jar.set("k", b"old\n");
+    let editor = fake_editor(
+        jar.home.as_path(),
+        "editor",
+        &format!(
+            "echo new > \"$1\"; {} rekey -f",
+            env!("CARGO_BIN_EXE_keyjar")
+        ),
+    );
+    let out = jar
+        .command(&["edit", "k"])
+        .env("EDITOR", &editor)
+        .output()
+        .unwrap();
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert_eq!(jar.run(&["get", "k"]).stdout, b"new");
+}
+
+#[test]
+fn an_edit_that_cannot_be_saved_is_kept() {
+    let jar = Sandbox::new();
+    jar.set("k", b"old\n");
+    let runtime = jar.home.join("runtime");
+    std::fs::create_dir(&runtime).unwrap();
+    let editor = fake_editor(
+        jar.home.as_path(),
+        "editor",
+        &format!(
+            "echo new > \"$1\"; rm \"{}\"",
+            identity_path(&jar).display()
+        ),
+    );
+    let out = jar
+        .command(&["edit", "k"])
+        .env("EDITOR", &editor)
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .output()
+        .unwrap();
+    assert_eq!(code(&out), 1);
+    let kept = stderr(&out)
+        .lines()
+        .find_map(|line| line.split_once("kept unencrypted at "))
+        .unwrap()
+        .1;
+    assert!(kept.starts_with(runtime.to_str().unwrap()), "{kept}");
+    assert_eq!(std::fs::read(kept).unwrap(), b"new\n");
+}
+
+// Ctrl-C goes to keyjar and the editor alike. keyjar must outlive the editor
+// to delete the plaintext.
+#[test]
+fn edit_cleans_up_after_an_interrupt() {
+    let jar = Sandbox::new();
+    let runtime = jar.home.join("runtime");
+    std::fs::create_dir(&runtime).unwrap();
+    let editor = fake_editor(
+        jar.home.as_path(),
+        "editor",
+        "sleep 0.2; kill -INT $PPID; exit 1",
+    );
+    let out = jar
+        .command(&["edit", "k"])
+        .env("EDITOR", &editor)
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("value unchanged"), "{}", stderr(&out));
+    assert_eq!(std::fs::read_dir(&runtime).unwrap().count(), 0);
+}
+
 #[test]
 fn edit_without_an_editor_is_an_error() {
     let jar = Sandbox::new();

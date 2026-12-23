@@ -208,16 +208,30 @@ fn edit(store: &Store, name: &Name, quiet: bool) -> anyhow::Result<ExitCode> {
     };
     match edit::edit_with_editor(&editor, &initial)? {
         EditOutcome::Unchanged => notice(quiet, format_args!("{name} unchanged")),
-        EditOutcome::Changed(value) => {
-            store.write(
-                name,
-                &identity.recipient(),
-                &crypt::encrypt(&identity, &value)?,
-            )?;
+        EditOutcome::Changed(draft) => {
+            if let Err(err) = store_edit(store, name, &draft.value) {
+                // An error, so --quiet does not hide it.
+                eprintln!(
+                    "keyjar: {name} not saved; your edit is kept unencrypted at {}",
+                    draft.keep().display()
+                );
+                return Err(err);
+            }
             notice(quiet, format_args!("stored {name}"));
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Loads the identity again: a rekey may have replaced it while the editor
+/// was open.
+fn store_edit(store: &Store, name: &Name, value: &[u8]) -> anyhow::Result<()> {
+    let identity = crypt::load_identity(&paths::identity_path()?)?;
+    store.write(
+        name,
+        &identity.recipient(),
+        &crypt::encrypt(&identity, value)?,
+    )
 }
 
 fn env(store: &Store, namespace: Option<&Namespace>, quiet: bool) -> anyhow::Result<ExitCode> {

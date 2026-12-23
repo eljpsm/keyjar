@@ -5,14 +5,31 @@
 use std::ffi::OsString;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 
 use anyhow::{Context, bail};
 
 /// Unchanged is distinct from Changed with equal bytes: it means keyjar leaves
 /// the ciphertext alone rather than re-encrypting to a new file.
 pub(crate) enum EditOutcome {
-    Changed(Vec<u8>),
+    Changed(Draft),
     Unchanged,
+}
+
+/// The edited value and the file it came from. Dropping it deletes the file.
+pub(crate) struct Draft {
+    pub(crate) value: Vec<u8>,
+    file: tempfile::NamedTempFile,
+    workspace: tempfile::TempDir,
+}
+
+impl Draft {
+    /// Leave the file behind, for when it holds the only copy of the edit.
+    pub(crate) fn keep(mut self) -> PathBuf {
+        self.file.disable_cleanup(true);
+        let _ = self.workspace.keep();
+        self.file.path().to_path_buf()
+    }
 }
 
 pub(crate) fn edit_with_editor(editor: &str, initial: &[u8]) -> anyhow::Result<EditOutcome> {
@@ -43,22 +60,40 @@ fn edit_with_editor_in(
     // EDITOR is split on whitespace, not run through a shell. That handles
     // `code --wait` and `emacsclient -t`; a quoted path with spaces does
     // not survive, the same tradeoff sudoedit makes.
-    let status = std::process::Command::new(program)
+    let mut child = std::process::Command::new(program)
         .args(&args)
         .arg(file.path())
-        .status()
+        .spawn()
         .with_context(|| format!("running editor {program}"))?;
+    // Ctrl-C reaches keyjar too, and dying here would leave the plaintext
+    // behind. Set after the spawn, or the editor would inherit it.
+    let on_interrupt = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
+    let on_quit = unsafe { libc::signal(libc::SIGQUIT, libc::SIG_IGN) };
+    let status = child.wait();
+    unsafe {
+        libc::signal(libc::SIGINT, on_interrupt);
+        libc::signal(libc::SIGQUIT, on_quit);
+    }
+    let status = status.with_context(|| format!("waiting for editor {program}"))?;
     if !status.success() {
         bail!("editor exited with {status}; value unchanged");
     }
 
     // Re-read by path, not the held handle: vim and friends replace the
     // file by rename, leaving the original inode stale.
-    let edited = std::fs::read(file.path()).context("reading edited value")?;
-    if edited == initial {
+    let mut value = std::fs::read(file.path()).context("reading edited value")?;
+    // Editors end a file with a newline, which would break a one-line key.
+    if !initial.is_empty() && !initial.ends_with(b"\n") && value.ends_with(b"\n") {
+        value.pop();
+    }
+    if value == initial {
         Ok(EditOutcome::Unchanged)
     } else {
-        Ok(EditOutcome::Changed(edited))
+        Ok(EditOutcome::Changed(Draft {
+            value,
+            file,
+            workspace,
+        }))
     }
 }
 
@@ -71,12 +106,14 @@ fn workspace(xdg_runtime: Option<OsString>) -> anyhow::Result<tempfile::TempDir>
         && runtime.is_absolute()
         && let Ok(workspace) = tempfile::Builder::new()
             .prefix("keyjar-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in(runtime)
     {
         return Ok(workspace);
     }
     tempfile::Builder::new()
         .prefix("keyjar-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()
         .context("creating editor workspace")
 }
@@ -84,6 +121,7 @@ fn workspace(xdg_runtime: Option<OsString>) -> anyhow::Result<tempfile::TempDir>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::MetadataExt;
     use std::path::Path;
 
     #[test]
@@ -98,6 +136,15 @@ mod tests {
         let dir = workspace(Some(OsString::from("relative"))).unwrap();
         assert!(dir.path().is_absolute());
         assert_ne!(dir.path().parent(), Some(Path::new("relative")));
+    }
+
+    #[test]
+    fn the_workspace_is_private() {
+        let runtime = tempfile::tempdir().unwrap();
+        for base in [Some(runtime.path().as_os_str().to_owned()), None] {
+            let mode = workspace(base).unwrap().path().metadata().unwrap().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
     }
 
     fn no_residue(base: &Path) {
@@ -125,13 +172,14 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let editor = format!("sh {}", script.display());
-        let EditOutcome::Changed(bytes) =
+        let EditOutcome::Changed(draft) =
             edit_with_editor_in(&editor, b"start\n", Some(dir.path().as_os_str().to_owned()))
                 .unwrap()
         else {
             panic!("expected a change");
         };
-        assert_eq!(bytes, b"start\nadded\n");
+        assert_eq!(draft.value, b"start\nadded\n");
+        drop(draft);
         no_residue(dir.path());
     }
 
