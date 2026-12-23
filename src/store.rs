@@ -287,11 +287,13 @@ impl Store {
         relative.strip_suffix(SUFFIX)?.parse().ok()
     }
 
-    /// Only a store that is not there counts. One that cannot be reached is an
-    /// error, or `run` would start its command without the secrets.
+    /// Only a store that is not there counts. One that cannot be reached, such
+    /// as a link to an unmounted drive, is an error, or `run` would start its
+    /// command without the secrets.
     fn is_missing(&self) -> anyhow::Result<bool> {
         let exists = self.dir.try_exists();
-        Ok(!exists.with_context(|| format!("opening store {}", self.dir.display()))?)
+        let exists = exists.with_context(|| format!("opening store {}", self.dir.display()))?;
+        Ok(!exists && !self.dir.is_symlink())
     }
 
     /// Take the store lock. The lock file is created on demand and never

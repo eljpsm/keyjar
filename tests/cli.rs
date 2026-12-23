@@ -535,21 +535,24 @@ fn a_prefix_that_matches_nothing_is_an_error() {
 #[test]
 fn an_unreachable_store_is_not_an_empty_one() {
     let jar = Sandbox::new();
+    jar.set("k", b"v\n");
     let file = jar.home.join("file");
     std::fs::write(&file, b"").unwrap();
-    for args in [
-        &["ls"][..],
-        &["env"],
-        &["get", "k"],
-        &["run", "--", "echo", "ran"],
-    ] {
-        let out = jar
-            .command(args)
-            .env("KEYJAR_STORE", file.join("store"))
-            .output()
-            .unwrap();
-        assert_eq!(code(&out), 1, "{args:?}");
-        assert!(out.stdout.is_empty());
+    let link = jar.home.join("link");
+    std::os::unix::fs::symlink("gone", &link).unwrap();
+    for store in [&file.join("store"), &link] {
+        for args in [
+            &["ls"][..],
+            &["env"],
+            &["get", "k"],
+            &["rm", "-f", "k"],
+            &["run", "--", "echo", "ran"],
+        ] {
+            let out = jar.run_in(store, args);
+            assert_eq!(code(&out), 1, "{args:?}");
+            assert!(stderr(&out).contains("opening store"), "{}", stderr(&out));
+            assert!(out.stdout.is_empty());
+        }
     }
 }
 
@@ -557,11 +560,9 @@ fn an_unreachable_store_is_not_an_empty_one() {
 fn get_reports_a_value_it_could_not_write() {
     let jar = Sandbox::new();
     jar.set("k", b"v\n");
-    let full = std::fs::OpenOptions::new()
-        .write(true)
-        .open("/dev/full")
-        .unwrap();
-    let out = jar.command(&["get", "k"]).stdout(full).output().unwrap();
+    // The reading end is closed at once.
+    let (_, pipe) = std::io::pipe().unwrap();
+    let out = jar.command(&["get", "k"]).stdout(pipe).output().unwrap();
     assert_eq!(code(&out), 1);
 }
 
