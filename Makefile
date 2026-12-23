@@ -8,7 +8,7 @@ build:
 
 # Install keyjar onto PATH (~/.cargo/bin).
 install:
-	cargo install --path .
+	cargo install --locked --path .
 
 # Run all tests.
 test:
