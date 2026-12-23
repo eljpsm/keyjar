@@ -13,7 +13,7 @@ use std::path::Path;
 pub(crate) fn write_private(path: &Path, bytes: &[u8], overwrite: bool) -> io::Result<()> {
     let dir = parent(path).ok_or_else(|| io::Error::other("path has no parent"))?;
     let mut file = tempfile::Builder::new()
-        .prefix(&temp_prefix(path))
+        .prefix(&format!("{}.tmp-", temp_prefix(path)))
         .permissions(std::fs::Permissions::from_mode(0o600))
         .tempfile_in(dir)?;
     file.write_all(bytes)?;
@@ -39,10 +39,10 @@ pub(crate) fn sync_parent(path: &Path) -> io::Result<()> {
 /// not outlive the key file the user deletes. Only call this while no other
 /// write to those files can be in flight.
 pub(crate) fn remove_stale_temps(path: &Path) -> io::Result<()> {
-    let (Some(dir), Some(name)) = (parent(path), path.file_name()) else {
+    let Some(dir) = parent(path) else {
         return Ok(());
     };
-    let prefix = format!(".{}", name.to_string_lossy());
+    let prefix = temp_prefix(path);
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let file_name = entry.file_name();
@@ -55,10 +55,11 @@ pub(crate) fn remove_stale_temps(path: &Path) -> io::Result<()> {
 }
 
 /// Named after the target so a leftover is traceable to it, and so
-/// `remove_stale_temps` can find it.
+/// `remove_stale_temps` can find it. Cut short, so any name that fits the
+/// filesystem still fits with the suffix.
 fn temp_prefix(path: &Path) -> String {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    format!(".{name}.tmp-")
+    format!(".{name:.100}")
 }
 
 /// Create `dir` and any missing ancestors as 0700. Each new directory is
@@ -132,6 +133,14 @@ mod tests {
         write_private(&path, b"two", true).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"two");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn the_longest_file_name_can_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x".repeat(255));
+        write_private(&path, b"one", false).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"one");
     }
 
     #[test]

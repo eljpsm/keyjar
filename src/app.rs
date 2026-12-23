@@ -69,8 +69,9 @@ fn explain_wrong_identity(store: &Store, err: anyhow::Error) -> anyhow::Error {
     let old_path = paths::identity_sibling(&path, ".old");
     match left_behind(store, &current, &old_path) {
         Ok(Some(_)) => anyhow::anyhow!(
-            "this store is still on {}; run `keyjar rekey` to move it onto the current identity",
-            old_path.display()
+            "this store is not fully on the current identity; keep {} and run `{}`",
+            old_path.display(),
+            rekey_command(store)
         ),
         Ok(None) => err,
         Err(cause) => err.context(format!("{cause:#}")),
@@ -79,7 +80,7 @@ fn explain_wrong_identity(store: &Store, err: anyhow::Error) -> anyhow::Error {
 
 fn set(store: &Store, name: &Name, multiline: bool, quiet: bool) -> anyhow::Result<ExitCode> {
     let value = tty::read_secret(name.as_str(), multiline, quiet)?;
-    let identity = identity(quiet)?;
+    let identity = identity(store, quiet)?;
     store.write(
         name,
         &identity.recipient(),
@@ -197,7 +198,7 @@ fn edit(store: &Store, name: &Name, quiet: bool) -> anyhow::Result<ExitCode> {
         .ok()
         .filter(|e| !e.trim().is_empty())
         .context("EDITOR is not set")?;
-    let identity = identity(quiet)?;
+    let identity = identity(store, quiet)?;
     // A missing entry starts empty and is created on save; the editor is
     // the only ergonomic way to enter a multiline secret by hand.
     let initial = match store.read(name, &identity.recipient())? {
@@ -262,7 +263,7 @@ fn decrypted_pairs(
     if store.list_namespace(namespace)?.is_empty() {
         return Ok(Vec::new());
     }
-    let identity = existing_identity(quiet)?;
+    let identity = existing_identity(store, quiet)?;
     let entries = store.snapshot(namespace, &identity.recipient())?;
     let names: Vec<_> = entries.iter().map(|(name, _)| name.clone()).collect();
     let pairs = name::env_pairs(&names, namespace)?;
@@ -298,19 +299,10 @@ fn rekey(store: &Store, force: bool, quiet: bool) -> anyhow::Result<ExitCode> {
     let old_path = paths::identity_sibling(&identity_path, ".old");
     let new_path = paths::identity_sibling(&identity_path, ".new");
     if new_path.exists() {
-        bail!(
-            "{}",
-            interrupted_rekey_message(store, &identity_path, &new_path)?
-        );
+        bail!("{}", interrupted_rekey_message(&identity_path, &new_path));
     }
     // Fail on a missing identity before the lock file can create anything.
     crypt::load_identity(&identity_path)?;
-    if identity_path.symlink_metadata()?.is_symlink() {
-        bail!(
-            "{} is a symlink, which rekey would replace with a file; rotate it by hand",
-            identity_path.display()
-        );
-    }
     let _lock = lock_identity(&identity_path)?;
     // Under the lock no other write to the key files can be in flight.
     files::remove_stale_temps(&identity_path)
@@ -320,12 +312,15 @@ fn rekey(store: &Store, force: bool, quiet: bool) -> anyhow::Result<ExitCode> {
     let Some(marker) = store.bound_recipient()? else {
         // Errors first if entries exist without a marker.
         store.list(None)?;
-        bail!("store is empty; nothing to rekey");
+        bail!(
+            "no keyjar store at {} (missing or empty); nothing to rekey",
+            store.dir().display()
+        );
     };
     if marker != old_identity.recipient() {
         let Some(from) = left_behind(store, &old_identity, &old_path)? else {
             if !old_path.exists() {
-                return Err(WrongIdentity.into());
+                return Err(store.wrong_identity().into());
             }
             bail!(
                 "this store uses neither {} nor {}",
@@ -341,9 +336,23 @@ fn rekey(store: &Store, force: bool, quiet: bool) -> anyhow::Result<ExitCode> {
             quiet,
         );
     }
+    if identity_path.symlink_metadata()?.is_symlink() {
+        bail!(
+            "{} is a symlink, which rekey would replace with a file; rotate it by hand",
+            identity_path.display()
+        );
+    }
+    if crypt::holds_several_keys(&identity_path)? {
+        bail!(
+            "{} holds more than one key and rekey would drop the others; \
+             give keyjar a file of its own",
+            identity_path.display()
+        );
+    }
     // Refuse before the prompt; the checkpoint checks again, since identity.old
     // can change while the prompt waits.
     if old_path.exists() {
+        check_entries(store, &old_identity, &old_path)?;
         check_old_key(&old_identity, &old_path)?;
     }
     // Rekeying from an older kind is the migration to the current one. Say so.
@@ -397,6 +406,25 @@ fn rekey(store: &Store, force: bool, quiet: bool) -> anyhow::Result<ExitCode> {
         ),
     );
     Ok(ExitCode::SUCCESS)
+}
+
+/// check_old_key advises deleting identity.old. An entry restored from an
+/// older copy of the store may still need it.
+fn check_entries(
+    store: &Store,
+    current: &crypt::Identity,
+    old_path: &std::path::Path,
+) -> anyhow::Result<()> {
+    for (name, ciphertext) in store.snapshot(None, &current.recipient())? {
+        crypt::decrypt(current, &ciphertext).with_context(|| {
+            format!(
+                "entry {name} does not open with the current identity. Keep {}, \
+                 try it with `age -d -i`, and set the entry again",
+                old_path.display()
+            )
+        })?;
+    }
+    Ok(())
 }
 
 /// identity.old may hold the current key: a rotation cut short after copying
@@ -510,42 +538,36 @@ fn move_store(
 }
 
 /// keyjar 0.1.0 rotated through identity.new, and a crash could leave it
-/// behind. Whether that rotation finished decides the advice: the marker was
-/// written last, so a marker matching identity.new proves every entry was
-/// rewritten and only the file swap remains.
-fn interrupted_rekey_message(
-    store: &Store,
-    identity: &std::path::Path,
-    new_path: &std::path::Path,
-) -> anyhow::Result<String> {
+/// behind. Any store may have entries on either key by then, so the advice
+/// keeps both: after the swap, rekey moves whatever is left.
+fn interrupted_rekey_message(identity: &std::path::Path, new_path: &std::path::Path) -> String {
     let (id, new) = (identity.display(), new_path.display());
     // The swap renamed identity away before installing identity.new.
     if !identity.exists() {
-        return Ok(format!(
-            "an interrupted rekey left {new} and no {id}; finish it: mv {new} {id}"
-        ));
+        return format!("an interrupted rekey left {new} and no {id}; finish it: mv {new} {id}");
     }
-    let finished = match crypt::load_identity(new_path) {
-        Ok(new_identity) => {
-            store.bound_recipient()?.as_deref() == Some(new_identity.recipient().as_str())
-        }
-        Err(_) => false,
-    };
-    if finished {
-        Ok(format!(
-            "an interrupted rekey already rotated this store; finish it: mv {id} {id}.old && mv {new} {id}"
-        ))
-    } else {
-        Ok(format!(
-            "an interrupted rekey left {new}; entries may be split between the two keys. \
-             Decrypt with `age -d -i {id} -i {new}`, re-set any entry keyjar cannot read, \
-             then delete {new}"
-        ))
+    if crypt::load_identity(new_path).is_err() {
+        return format!(
+            "an interrupted rekey left {new}, which holds no usable key; \
+             delete it once every entry in every store reads"
+        );
     }
+    let old = paths::identity_sibling(identity, ".old");
+    if old.exists() {
+        return format!(
+            "an interrupted rekey left {new}. {} may be another store's only key; \
+             move it somewhere safe and rerun",
+            old.display()
+        );
+    }
+    format!(
+        "an interrupted rekey left {new}; finish it: mv {id} {id}.old && mv {new} {id}, \
+         then run `keyjar --store DIR rekey` in each store keyjar cannot read"
+    )
 }
 
 fn read_entry(store: &Store, name: &Name, quiet: bool) -> anyhow::Result<Vec<u8>> {
-    let identity = existing_identity(quiet)?;
+    let identity = existing_identity(store, quiet)?;
     let Some(ciphertext) = store.read(name, &identity.recipient())? else {
         bail!("no entry named {name}");
     };
@@ -553,8 +575,18 @@ fn read_entry(store: &Store, name: &Name, quiet: bool) -> anyhow::Result<Vec<u8>
 }
 
 /// For set and edit, which may be the first use ever.
-fn identity(quiet: bool) -> anyhow::Result<crypt::Identity> {
+fn identity(store: &Store, quiet: bool) -> anyhow::Result<crypt::Identity> {
     let path = paths::identity_path()?;
+    // A new key could never open a store that already has one. The marker is
+    // read first: a concurrent first use creates the identity before it.
+    if store.bound_recipient()?.is_some() && !path.try_exists()? {
+        crypt::refuse_beside_leftover_keys(&path)?;
+        bail!(
+            "no identity at {}; {} names the key this store needs",
+            path.display(),
+            store.marker_path().display()
+        );
+    }
     let (identity, source) = crypt::load_or_create_identity(&path)?;
     if matches!(source, IdentitySource::Created) {
         notice(
@@ -562,29 +594,36 @@ fn identity(quiet: bool) -> anyhow::Result<crypt::Identity> {
             format_args!("created identity at {}", path.display()),
         );
     }
-    suggest_rekey(&identity, quiet);
+    suggest_rekey(store, &identity, quiet);
     Ok(identity)
 }
 
 /// For reads. Entries exist, so the identity must too.
-fn existing_identity(quiet: bool) -> anyhow::Result<crypt::Identity> {
+fn existing_identity(store: &Store, quiet: bool) -> anyhow::Result<crypt::Identity> {
     let identity = crypt::load_identity(&paths::identity_path()?)?;
-    suggest_rekey(&identity, quiet);
+    suggest_rekey(store, &identity, quiet);
     Ok(identity)
 }
 
 /// Scripts that only ever read would otherwise never learn their key kind is
 /// on its way out. rekey loads its identity directly, so it never nags.
-fn suggest_rekey(identity: &crypt::Identity, quiet: bool) {
+fn suggest_rekey(store: &Store, identity: &crypt::Identity, quiet: bool) {
     if !identity.is_current() {
         notice(
             quiet,
             format_args!(
-                "identity is {}, which a later keyjar drops; run `keyjar rekey`",
-                identity.kind()
+                "identity is {}, which a later keyjar drops; run `{}`",
+                identity.kind(),
+                rekey_command(store)
             ),
         );
     }
+}
+
+/// Names the store, since plain `keyjar rekey` acts on the default one.
+fn rekey_command(store: &Store) -> String {
+    let dir = store.dir().display().to_string();
+    format!("keyjar --store {} rekey", name::shell_quote(&dir))
 }
 
 fn notice(quiet: bool, message: std::fmt::Arguments) {

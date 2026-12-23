@@ -84,7 +84,7 @@ pub(crate) fn load_or_create_identity(path: &Path) -> anyhow::Result<(Identity, 
 /// A missing identity next to a leftover key means a rekey was cut short or
 /// a file was moved by hand. A fresh key here would strand every entry that
 /// the leftover key still opens.
-fn refuse_beside_leftover_keys(path: &Path) -> anyhow::Result<()> {
+pub(crate) fn refuse_beside_leftover_keys(path: &Path) -> anyhow::Result<()> {
     // identity.new first: rekey knows how to finish what left it.
     let new = paths::identity_sibling(path, ".new");
     if new.exists() {
@@ -150,6 +150,18 @@ pub(crate) fn write_identity_file(
         identity.secret().expose_secret()
     );
     files::write_private(path, contents.as_bytes(), overwrite)
+}
+
+/// keyjar uses the first key in the file. rekey must not replace a file that
+/// holds others.
+pub(crate) fn holds_several_keys(path: &Path) -> anyhow::Result<bool> {
+    let contents = std::fs::read_to_string(path)
+        .with_context(|| format!("reading identity {}", path.display()))?;
+    let keys = contents
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'));
+    Ok(keys.count() > 1)
 }
 
 /// Lines, `#` comments, first AGE-SECRET-KEY line wins. Hand-parsed to stay
