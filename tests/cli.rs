@@ -231,6 +231,43 @@ fn terminal_set_hides_input_and_restores_echo() {
     assert_eq!(jar.run(&["get", "terminal"]).stdout, b"hidden-value");
 }
 
+// The shell restores its own terminal settings when a job resumes, so a
+// suspended prompt would come back with echo on.
+#[test]
+fn terminal_set_ignores_suspend() {
+    let jar = Sandbox::new();
+    let mut child = PtyChild::spawn(jar.command(&["set", "terminal"]));
+    child.read_until(b"value for terminal: ");
+    let pid = child.child.id() as libc::pid_t;
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTSTP) }, 0);
+    child.write(b"hidden-value\n");
+    assert!(child.finish().status.success());
+    assert_eq!(jar.run(&["get", "terminal"]).stdout, b"hidden-value");
+}
+
+#[test]
+fn terminal_set_refuses_values_it_would_cut() {
+    let jar = Sandbox::new();
+    jar.set("terminal", b"old\n");
+    let long = [&[b'x'; 5000][..], b"\n"].concat();
+    for (input, expected) in [
+        (&b"\n"[..], "empty value"),
+        (b"first\nsecond\n", "more than one line"),
+        (b"first\nno newline", "more than one line"),
+        (&long, "too long"),
+    ] {
+        let mut child = PtyChild::spawn(jar.command(&["set", "terminal"]));
+        child.read_until(b"value for terminal: ");
+        child.write(input);
+        let out = child.finish();
+        let transcript = String::from_utf8_lossy(&out.transcript);
+        assert_eq!(out.status.code(), Some(1), "{transcript}");
+        assert!(transcript.contains(expected), "{transcript}");
+        assert!(out.echo_enabled);
+        assert_eq!(jar.run(&["get", "terminal"]).stdout, b"old");
+    }
+}
+
 #[test]
 fn terminal_get_requires_force() {
     let jar = Sandbox::new();
@@ -276,6 +313,25 @@ fn set_then_get_round_trips_the_exact_bytes() {
 
     let out = jar.run(&["get", "openai", "-n"]);
     assert_eq!(out.stdout, b"sk-123\n");
+}
+
+// A failed command before the pipe sends nothing. Storing that would destroy
+// the old value.
+#[test]
+fn set_refuses_empty_and_partly_read_input() {
+    let jar = Sandbox::new();
+    jar.set("k", b"old\n");
+    for (args, input, expected) in [
+        (&["set", "k"][..], &b""[..], "empty value"),
+        (&["set", "k"], b"\n", "empty value"),
+        (&["set", "-m", "k"], b"", "empty value"),
+        (&["set", "k"], b"one\ntwo\n", "--multiline"),
+    ] {
+        let out = jar.run_with_stdin(args, input);
+        assert_eq!(code(&out), 1);
+        assert!(stderr(&out).contains(expected), "{}", stderr(&out));
+        assert_eq!(jar.run(&["get", "k"]).stdout, b"old");
+    }
 }
 
 #[test]

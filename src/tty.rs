@@ -6,27 +6,60 @@
 use std::io::{BufRead, IsTerminal, Write};
 use std::os::fd::AsRawFd;
 
-use anyhow::Context;
+use anyhow::{Context, bail};
+
+/// Linux cuts a longer terminal line to this many bytes without a word.
+const TERMINAL_LINE_MAX: usize = 4095;
 
 /// Read a secret from stdin. On a terminal the input is not echoed; from a
 /// pipe it is read plainly. Single-line mode strips the trailing newline,
-/// multiline reads to EOF verbatim.
+/// multiline reads to EOF verbatim. Input that is empty or would be stored
+/// only in part is an error, since `set` overwrites.
 pub(crate) fn read_secret(name: &str, multiline: bool, quiet: bool) -> anyhow::Result<Vec<u8>> {
     let stdin = std::io::stdin();
-    if !stdin.is_terminal() {
-        return read_plain(&mut stdin.lock(), multiline);
+    let (value, more) = if stdin.is_terminal() {
+        read_hidden(&stdin, name, multiline, quiet)?
+    } else {
+        let mut input = stdin.lock();
+        let value = read_plain(&mut input, multiline)?;
+        let more = !input.fill_buf().context("reading stdin")?.is_empty();
+        (value, more)
+    };
+    if more {
+        bail!("more than one line; {name} not changed. Use --multiline to store them all");
     }
+    if value.is_empty() {
+        bail!("empty value; {name} not changed");
+    }
+    Ok(value)
+}
+
+/// The value, and whether more lines followed it.
+fn read_hidden(
+    stdin: &std::io::Stdin,
+    name: &str,
+    multiline: bool,
+    quiet: bool,
+) -> anyhow::Result<(Vec<u8>, bool)> {
+    let guard = NoEcho::engage(stdin.as_raw_fd()).context("disabling echo")?;
     if !quiet {
         let hint = if multiline { " (end with ^D)" } else { "" };
         eprint!("value for {name}{hint}: ");
         std::io::stderr().flush()?;
     }
-    let guard = NoEcho::engage(stdin.as_raw_fd()).context("disabling echo")?;
     let value = read_plain(&mut stdin.lock(), multiline);
+    let more = !multiline && guard.discard_rest();
     drop(guard);
     // The terminal swallowed the enter keypress along with the input.
     eprintln!();
-    value
+    let value = value?;
+    if value
+        .split(|&byte| byte == b'\n')
+        .any(|line| line.len() >= TERMINAL_LINE_MAX)
+    {
+        bail!("line too long for a terminal; {name} not changed. Pipe the value in instead");
+    }
+    Ok((value, more))
 }
 
 fn read_plain(input: &mut impl BufRead, multiline: bool) -> anyhow::Result<Vec<u8>> {
@@ -67,6 +100,7 @@ pub(crate) fn confirm(prompt: &str) -> anyhow::Result<bool> {
 struct NoEcho {
     fd: i32,
     original: libc::termios,
+    on_suspend: libc::sighandler_t,
 }
 
 impl NoEcho {
@@ -79,13 +113,45 @@ impl NoEcho {
         if unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &hidden) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
-        Ok(NoEcho { fd, original })
+        // The shell turns echo back on when a suspended job resumes.
+        let on_suspend = unsafe { libc::signal(libc::SIGTSTP, libc::SIG_IGN) };
+        Ok(NoEcho {
+            fd,
+            original,
+            on_suspend,
+        })
+    }
+
+    /// Read and drop the rest of a paste until it pauses. Left alone, it would
+    /// reach the shell and its history. True if there was any.
+    fn discard_rest(&self) -> bool {
+        // Without ICANON a last line with no newline is readable too.
+        let mut raw = without_echo(self.original);
+        raw.c_lflag &= !libc::ICANON;
+        raw.c_cc[libc::VMIN] = 1;
+        unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &raw) };
+        let mut input = libc::pollfd {
+            fd: self.fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let mut buf = [0u8; 4096];
+        let mut more = false;
+        while unsafe { libc::poll(&mut input, 1, 50) } > 0
+            && unsafe { libc::read(self.fd, buf.as_mut_ptr().cast(), buf.len()) } > 0
+        {
+            more = true;
+        }
+        more
     }
 }
 
 impl Drop for NoEcho {
     fn drop(&mut self) {
-        unsafe { libc::tcsetattr(self.fd, libc::TCSAFLUSH, &self.original) };
+        unsafe {
+            libc::tcsetattr(self.fd, libc::TCSAFLUSH, &self.original);
+            libc::signal(libc::SIGTSTP, self.on_suspend);
+        }
     }
 }
 

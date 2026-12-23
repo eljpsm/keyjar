@@ -28,6 +28,9 @@ keyjar set openai               # prompts, input hidden
 # Set a nested value.
 keyjar set work/aws-access-key  # names nest with /
 
+# Set a value with more than one line.
+keyjar set -m tls/key < key.pem
+
 # Get a value.
 keyjar get openai
 # Show a value.
