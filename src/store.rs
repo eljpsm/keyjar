@@ -30,6 +30,10 @@ impl Store {
         Store { dir }
     }
 
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// Existence without decryption, so `rm` works with no identity at hand.
     pub(crate) fn contains(&self, name: &Name) -> anyhow::Result<bool> {
         if !self.dir.exists() {
@@ -171,10 +175,11 @@ impl Store {
             rewritten.push((name, ciphertext));
         }
         checkpoint()?;
-        for (name, ciphertext) in &rewritten {
-            self.write_entry_unlocked(name, ciphertext)?;
-        }
-        self.write_marker_unlocked(new)?;
+        rewritten
+            .iter()
+            .try_for_each(|(name, ciphertext)| self.write_entry_unlocked(name, ciphertext))
+            .and_then(|()| self.write_marker_unlocked(new))
+            .context("rekey is half done; keep both key files, fix this, and rerun it")?;
         Ok(rewritten.len())
     }
 
@@ -234,7 +239,8 @@ impl Store {
 
     /// Walk the tree for entry names. Anything that is not a `.age` file with
     /// a valid name is skipped: the store may sit next to unrelated files, and
-    /// a stray one is not worth failing a listing over.
+    /// a stray one is not worth failing a listing over. A symlink that may
+    /// hide entries is an error: rekey would leave them on the old key.
     fn list_unlocked(&self) -> anyhow::Result<Vec<Name>> {
         let mut names = Vec::new();
         let mut stack = vec![self.dir.clone()];
@@ -252,11 +258,21 @@ impl Store {
                 let Some(file_name) = file_name.to_str() else {
                     continue;
                 };
-                if file_name.starts_with('.') {
+                // No entry can live here or below, so an unreadable folder such
+                // as lost+found does not matter.
+                if file_name.parse::<Name>().is_err() {
                     continue;
                 }
                 let path = entry.path();
-                if entry.file_type()?.is_dir() {
+                let file_type = entry.file_type()?;
+                if file_type.is_symlink() && !path.is_file() {
+                    bail!(
+                        "{} is a symlink that does not lead to a file; \
+                         link the whole store, not parts of it",
+                        path.display()
+                    );
+                }
+                if file_type.is_dir() {
                     stack.push(path);
                 } else if file_name.ends_with(SUFFIX)
                     && let Some(name) = self.name_of(&path)
@@ -345,14 +361,22 @@ impl Store {
     fn check_recipient(&self, recipient: &str) -> anyhow::Result<()> {
         match self.read_marker()? {
             Some(stored) if stored == recipient => Ok(()),
-            Some(_) => Err(WrongIdentity.into()),
+            Some(_) => Err(self.wrong_identity().into()),
             None => {
                 if self.list_unlocked()?.is_empty() {
                     return Ok(());
                 }
-                bail!("store has entries but no recipient marker");
+                bail!("store has entries but no {RECIPIENT_FILE} file");
             }
         }
+    }
+
+    pub(crate) fn wrong_identity(&self) -> WrongIdentity {
+        WrongIdentity(self.marker_path())
+    }
+
+    pub(crate) fn marker_path(&self) -> PathBuf {
+        self.dir.join(RECIPIENT_FILE)
     }
 
     /// The same invariant for operations that never see an identity (`ls`,
@@ -360,7 +384,7 @@ impl Store {
     /// not treat an unmarked pile of ciphertext as a keyjar store.
     fn check_marker_exists(&self, names: &[Name]) -> anyhow::Result<()> {
         if !names.is_empty() && !self.dir.join(RECIPIENT_FILE).exists() {
-            bail!("store has entries but no recipient marker");
+            bail!("store has entries but no {RECIPIENT_FILE} file");
         }
         Ok(())
     }
@@ -383,7 +407,7 @@ impl Store {
             return self.check_recipient(recipient);
         }
         if !self.list_unlocked()?.is_empty() {
-            bail!("store has entries but no recipient marker");
+            bail!("store has entries but no {RECIPIENT_FILE} file");
         }
         match write_private(&path, format!("{recipient}\n").as_bytes(), false) {
             Ok(()) => Ok(()),
@@ -398,11 +422,15 @@ impl Store {
 /// The selected identity does not own this store. Typed so the caller can
 /// look for the key that does and say so.
 #[derive(Debug)]
-pub(crate) struct WrongIdentity;
+pub(crate) struct WrongIdentity(PathBuf);
 
 impl std::fmt::Display for WrongIdentity {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("selected identity does not match the store recipient")
+        write!(
+            f,
+            "selected identity does not match the store recipient in {}",
+            self.0.display()
+        )
     }
 }
 
@@ -488,6 +516,41 @@ mod tests {
         std::fs::write(store.dir.join(".keyjar-stray.tmp"), b"x").unwrap();
         std::fs::create_dir(store.dir.join(".git")).unwrap();
         assert_eq!(store.list(None).unwrap(), names(&["openai", "work/aws"]));
+    }
+
+    // A file under a folder that is not a valid name part is no entry. The
+    // mode stands in for lost+found, which only root can read.
+    #[test]
+    fn listing_does_not_enter_folders_that_cannot_hold_entries() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_dir, store) = temp_store();
+        store.write(&name("openai"), &recipient(), b"c").unwrap();
+        let folder = store.dir.join("lost+found");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let listed = store.list(None);
+        // Or the temp directory could not be cleaned up.
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(listed.unwrap(), names(&["openai"]));
+    }
+
+    // Skipping these would let rekey retire the only key that opens what is
+    // behind them.
+    #[test]
+    fn listing_refuses_a_symlink_that_may_hide_entries() {
+        let (dir, store) = temp_store();
+        store.write(&name("openai"), &recipient(), b"c").unwrap();
+        let link = store.dir.join("work");
+        for target in [dir.path(), &dir.path().join("missing")] {
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            let err = store.list(None).unwrap_err();
+            assert!(err.to_string().contains("symlink"), "{err:#}");
+            std::fs::remove_file(&link).unwrap();
+        }
+        std::os::unix::fs::symlink(store.dir.join("openai.age"), store.dir.join("copy.age"))
+            .unwrap();
+        assert_eq!(store.list(None).unwrap(), names(&["copy", "openai"]));
     }
 
     #[test]
@@ -714,6 +777,28 @@ mod tests {
         );
         assert!(result.is_err());
         assert_eq!(store.read(&name("a"), &old).unwrap().unwrap(), b"one");
+    }
+
+    #[test]
+    fn a_failed_write_after_the_checkpoint_says_to_keep_both_keys() {
+        let (_dir, store) = temp_store();
+        let old = recipient();
+        store.write(&name("a"), &old, b"one").unwrap();
+        store.write(&name("work/b"), &old, b"two").unwrap();
+        let work = store.dir.join("work");
+        let err = store
+            .rekey(
+                &old,
+                &recipient(),
+                |_, _| Ok(b"new".to_vec()),
+                || {
+                    std::fs::remove_dir_all(&work)?;
+                    Ok(std::fs::write(&work, b"in the way")?)
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("keep both key files"), "{err:#}");
+        assert_eq!(store.bound_recipient().unwrap(), Some(old));
     }
 
     #[test]
