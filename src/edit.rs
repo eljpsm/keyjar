@@ -83,8 +83,7 @@ fn edit_with_editor_in(
     let mut value = std::fs::read(file.path()).context("reading edited value")?;
     // Editors end a file with a newline, which would break a one-line key. A
     // PEM or SSH key needs it.
-    if !initial.is_empty()
-        && !initial.ends_with(b"\n")
+    if !initial.ends_with(b"\n")
         && let Some((b'\n', line)) = value.split_last()
         && !line.contains(&b'\n')
     {

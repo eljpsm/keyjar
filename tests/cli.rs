@@ -1352,7 +1352,7 @@ fn edit_creates_updates_and_aborts_cleanly() {
         .unwrap();
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     let out = jar.run(&["get", "fresh"]);
-    assert_eq!(out.stdout, b"created\n");
+    assert_eq!(out.stdout, b"created");
 
     // A failing editor must leave the entry untouched.
     let failing = fake_editor(
@@ -1367,7 +1367,7 @@ fn edit_creates_updates_and_aborts_cleanly() {
         .unwrap();
     assert_eq!(code(&out), 1);
     let out = jar.run(&["get", "fresh"]);
-    assert_eq!(out.stdout, b"created\n");
+    assert_eq!(out.stdout, b"created");
 
     // No decrypted droppings may remain next to the ciphertext.
     let leftovers: Vec<_> = std::fs::read_dir(jar.store_dir())
@@ -1396,8 +1396,8 @@ fn an_unchanged_edit_does_not_replace_the_ciphertext() {
     assert_eq!(std::fs::read(path).unwrap(), before);
 }
 
-// Editors end a file with a newline. A one-line key stored without one must not
-// gain it. A value stored with one, and any longer key, must keep it.
+// Editors end a file with a newline. A one-line key, new or stored without one,
+// must not gain it. A value stored with one, and any longer key, must keep it.
 #[test]
 fn edit_keeps_the_final_newline_as_it_was() {
     let jar = Sandbox::new();
@@ -1405,13 +1405,13 @@ fn edit_keeps_the_final_newline_as_it_was() {
     let out = jar.run_with_stdin(&["set", "-m", "note"], b"one\n");
     assert!(out.status.success(), "{}", stderr(&out));
 
-    for (script, key, note) in [
-        ("echo one > \"$1\"", &b"one"[..], &b"one\n"[..]),
-        ("echo two > \"$1\"", b"two", b"two\n"),
-        ("seq 2 > \"$1\"", b"1\n2\n", b"1\n2\n"),
+    for (new, script, key, note) in [
+        ("new/a", "echo one > \"$1\"", &b"one"[..], &b"one\n"[..]),
+        ("new/b", "echo two > \"$1\"", b"two", b"two\n"),
+        ("new/c", "seq 2 > \"$1\"", b"1\n2\n", b"1\n2\n"),
     ] {
         let editor = fake_editor(jar.home.as_path(), "editor", script);
-        for (name, expected) in [("key", key), ("note", note)] {
+        for (name, expected) in [(new, key), ("key", key), ("note", note)] {
             let out = jar
                 .command(&["edit", name])
                 .env("EDITOR", &editor)
@@ -1495,6 +1495,20 @@ fn edit_cleans_up_after_an_interrupt() {
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
     assert!(stderr(&out).contains("value unchanged"), "{}", stderr(&out));
     assert_eq!(std::fs::read_dir(&runtime).unwrap().count(), 0);
+}
+
+#[test]
+fn an_empty_line_in_a_new_edit_stores_nothing() {
+    let jar = Sandbox::new();
+    let editor = fake_editor(jar.home.as_path(), "editor", "echo > \"$1\"");
+    let out = jar
+        .command(&["edit", "k"])
+        .env("EDITOR", &editor)
+        .output()
+        .unwrap();
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(stderr(&out).contains("k unchanged"), "{}", stderr(&out));
+    assert!(!jar.store_dir().join("k.age").exists());
 }
 
 #[test]
