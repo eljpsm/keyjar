@@ -105,6 +105,8 @@ fn get(
     if newline {
         stdout.write_all(b"\n")?;
     }
+    // Errors in the flush at exit are ignored, and a full disk shows up there.
+    stdout.flush()?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -221,12 +223,14 @@ fn edit(store: &Store, name: &Name, quiet: bool) -> anyhow::Result<ExitCode> {
 }
 
 fn env(store: &Store, namespace: Option<&Namespace>, quiet: bool) -> anyhow::Result<ExitCode> {
-    let mut stdout = std::io::stdout().lock();
+    // Printed only once complete: eval would apply the lines before an error.
+    let mut exports = String::new();
     for (var, _, value) in decrypted_pairs(store, namespace, quiet)? {
         let value = String::from_utf8(value)
             .map_err(|e| anyhow::anyhow!("value for {var} is not valid UTF-8: {e}"))?;
-        writeln!(stdout, "export {var}={}", name::shell_quote(&value))?;
+        exports += &format!("export {var}={}\n", name::shell_quote(&value));
     }
+    std::io::stdout().write_all(exports.as_bytes())?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -258,8 +262,12 @@ fn decrypted_pairs(
     quiet: bool,
 ) -> anyhow::Result<Vec<(String, Name, Vec<u8>)>> {
     // Nothing selected means nothing to decrypt, so do not demand an identity.
-    // `keyjar run -- cmd` stays usable before the first secret exists.
+    // `keyjar run -- cmd` stays usable before the first secret exists. A
+    // prefix asks for secrets, so there an empty selection is a mistake.
     if store.list_namespace(namespace)?.is_empty() {
+        if let Some(namespace) = namespace {
+            bail!("no entries under {namespace}/");
+        }
         return Ok(Vec::new());
     }
     let identity = existing_identity(quiet)?;

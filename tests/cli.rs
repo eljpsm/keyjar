@@ -476,6 +476,8 @@ fn env_rejects_non_utf8_values() {
     let jar = Sandbox::new();
     let out = jar.run_with_stdin(&["set", "-m", "binary"], b"\xff");
     assert!(out.status.success(), "{}", stderr(&out));
+    // Sorts first. eval must not apply it when a later value fails.
+    jar.set("a", b"fine\n");
 
     let out = jar.run(&["env"]);
     assert_eq!(code(&out), 1);
@@ -511,12 +513,64 @@ fn empty_environment_selections_need_no_identity() {
     assert!(!jar.home.join("config/keyjar/identity").exists());
 }
 
+// A mistyped prefix must not run the command with whatever the shell has.
+#[test]
+fn a_prefix_that_matches_nothing_is_an_error() {
+    let jar = Sandbox::new();
+    jar.set("work", b"v\n");
+    for args in [&["env", "work"][..], &["run", "work", "--", "echo", "ran"]] {
+        let out = jar.run(args);
+        assert_eq!(code(&out), 1);
+        assert!(out.stdout.is_empty());
+        assert!(
+            stderr(&out).contains("no entries under work/"),
+            "{}",
+            stderr(&out)
+        );
+    }
+}
+
+// A file in the path stands in for a store that cannot be reached: mode bits
+// do not stop root.
+#[test]
+fn an_unreachable_store_is_not_an_empty_one() {
+    let jar = Sandbox::new();
+    let file = jar.home.join("file");
+    std::fs::write(&file, b"").unwrap();
+    for args in [
+        &["ls"][..],
+        &["env"],
+        &["get", "k"],
+        &["run", "--", "echo", "ran"],
+    ] {
+        let out = jar
+            .command(args)
+            .env("KEYJAR_STORE", file.join("store"))
+            .output()
+            .unwrap();
+        assert_eq!(code(&out), 1, "{args:?}");
+        assert!(out.stdout.is_empty());
+    }
+}
+
+#[test]
+fn get_reports_a_value_it_could_not_write() {
+    let jar = Sandbox::new();
+    jar.set("k", b"v\n");
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let out = jar.command(&["get", "k"]).stdout(full).output().unwrap();
+    assert_eq!(code(&out), 1);
+}
+
 // The output of `env` is fed to a shell, so quoting is a correctness problem
 // before it is a safety one. Assert against a real eval, not the quoted form.
 #[test]
 fn hostile_values_survive_a_real_eval() {
     let jar = Sandbox::new();
-    let value = b"it's $HOME `pwd` \"quoted\"\nsecond line";
+    let value = b"it's $HOME `pwd` \"quoted\" \\\\ \\'\nsecond line\\";
     let out = jar.run_with_stdin(&["set", "-m", "tricky"], value);
     assert!(out.status.success(), "{}", stderr(&out));
 

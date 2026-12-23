@@ -64,6 +64,7 @@ command's own. `get` prints no trailing newline and refuses a terminal; use
 `env` and `run` uppercase each name into a variable and replace anything else
 with `_`. A prefix is stripped first, so `work/aws-access-key` becomes
 `AWS_ACCESS_KEY` under `keyjar env work` and `WORK_AWS_ACCESS_KEY` without one.
+A prefix that matches no entry is an error.
 
 ## Storage
 

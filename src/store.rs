@@ -32,7 +32,7 @@ impl Store {
 
     /// Existence without decryption, so `rm` works with no identity at hand.
     pub(crate) fn contains(&self, name: &Name) -> anyhow::Result<bool> {
-        if !self.dir.exists() {
+        if self.is_missing()? {
             return Ok(false);
         }
         let _lock = self.lock(LockMode::Shared)?;
@@ -43,7 +43,7 @@ impl Store {
     /// Read one ciphertext after checking that the selected identity belongs
     /// to this store.
     pub(crate) fn read(&self, name: &Name, recipient: &str) -> anyhow::Result<Option<Vec<u8>>> {
-        if !self.dir.exists() {
+        if self.is_missing()? {
             return Ok(None);
         }
         let _lock = self.lock(LockMode::Shared)?;
@@ -79,7 +79,7 @@ impl Store {
     /// False means the entry did not exist. Empty parent directories are
     /// pruned so a removed subtree leaves no husk behind.
     pub(crate) fn remove(&self, name: &Name) -> anyhow::Result<bool> {
-        if !self.dir.exists() {
+        if self.is_missing()? {
             return Ok(false);
         }
         let _lock = self.lock(LockMode::Exclusive)?;
@@ -112,7 +112,7 @@ impl Store {
     /// recipient, so no identity is needed. False means the source did not
     /// exist. Refuses an existing destination unless `overwrite`.
     pub(crate) fn rename(&self, old: &Name, new: &Name, overwrite: bool) -> anyhow::Result<bool> {
-        if !self.dir.exists() {
+        if self.is_missing()? {
             return Ok(false);
         }
         let _lock = self.lock(LockMode::Exclusive)?;
@@ -150,7 +150,7 @@ impl Store {
         transform: impl Fn(&Name, &[u8]) -> anyhow::Result<Vec<u8>>,
         checkpoint: impl FnOnce() -> anyhow::Result<()>,
     ) -> anyhow::Result<usize> {
-        if !self.dir.exists() {
+        if self.is_missing()? {
             bail!("store is empty; nothing to rekey");
         }
         let _lock = self.lock(LockMode::Exclusive)?;
@@ -181,7 +181,7 @@ impl Store {
     /// Sorted names. A missing store directory lists as empty: on a fresh
     /// machine `ls` should say nothing, not fail.
     pub(crate) fn list(&self, prefix: Option<&Name>) -> anyhow::Result<Vec<Name>> {
-        if !self.dir.exists() {
+        if self.is_missing()? {
             return Ok(Vec::new());
         }
         let _lock = self.lock(LockMode::Shared)?;
@@ -197,7 +197,7 @@ impl Store {
         &self,
         namespace: Option<&Namespace>,
     ) -> anyhow::Result<Vec<Name>> {
-        if !self.dir.exists() {
+        if self.is_missing()? {
             return Ok(Vec::new());
         }
         let _lock = self.lock(LockMode::Shared)?;
@@ -215,7 +215,7 @@ impl Store {
         namespace: Option<&Namespace>,
         recipient: &str,
     ) -> anyhow::Result<Vec<(Name, Vec<u8>)>> {
-        if !self.dir.exists() {
+        if self.is_missing()? {
             return Ok(Vec::new());
         }
         let _lock = self.lock(LockMode::Shared)?;
@@ -287,6 +287,13 @@ impl Store {
         relative.strip_suffix(SUFFIX)?.parse().ok()
     }
 
+    /// Only a store that is not there counts. One that cannot be reached is an
+    /// error, or `run` would start its command without the secrets.
+    fn is_missing(&self) -> anyhow::Result<bool> {
+        let exists = self.dir.try_exists();
+        Ok(!exists.with_context(|| format!("opening store {}", self.dir.display()))?)
+    }
+
     /// Take the store lock. The lock file is created on demand and never
     /// removed: unlinking it would let the next process lock a different
     /// inode and walk straight past a live holder.
@@ -310,7 +317,7 @@ impl Store {
 
     /// The recipient this store is bound to, if a marker exists.
     pub(crate) fn bound_recipient(&self) -> anyhow::Result<Option<String>> {
-        if !self.dir.exists() {
+        if self.is_missing()? {
             return Ok(None);
         }
         let _lock = self.lock(LockMode::Shared)?;
