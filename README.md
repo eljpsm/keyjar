@@ -7,7 +7,7 @@ rather than logins. Unix only.
 
 ```bash
 # Straight from GitHub:
-cargo install --git https://github.com/eljpsm/keyjar
+cargo install --locked --git https://github.com/eljpsm/keyjar
 
 # With Nix:
 nix run github:eljpsm/keyjar
@@ -65,6 +65,9 @@ command's own. `get` prints no trailing newline and refuses a terminal; use
 with `_`. A prefix is stripped first, so `work/aws-access-key` becomes
 `AWS_ACCESS_KEY` under `keyjar env work` and `WORK_AWS_ACCESS_KEY` without one.
 
+Shells reserve some variable names and may ignore an `eval` that sets them, such
+as `USERNAME` in zsh. `run` is not affected.
+
 ## Storage
 
 Entries are individual [age](https://age-encryption.org) encrypted files under
@@ -81,13 +84,28 @@ or back it up.
 > Secret values are encrypted. Entry names, directory structure, file sizes, and
 > change history are not.
 
+Back up the identity too, somewhere other than the store copy. Without it a copy
+cannot be opened.
+
+Link the whole store directory if you keep it elsewhere, not parts of it. Do not
+put one store inside another.
+
+### Editing
+
+`edit` hands the editor a decrypted temporary file and deletes it afterwards.
+Closing the terminal while the editor is open leaves that file in
+`$XDG_RUNTIME_DIR`, or in the system temp directory when that is unset. The
+editor may also keep its own copy of the text, for example in a swap or history
+file. Turn those off in `EDITOR` if that matters to you.
+
 ### Re-encryption
 
 `rekey` re-encrypts the store to a fresh key of the kind keyjar currently
 creates, and keeps the previous key at `identity.old`. The identity is shared
 across stores, so other stores stay on `identity.old`. Run
 `keyjar --store DIR rekey` in each of them to move it onto the current identity,
-then delete `identity.old`.
+then delete `identity.old`. Copies of a store made before the `rekey` still need
+the old key, so back it up first if you have any.
 
 An interrupted `rekey` finishes when run again. Only one `rekey` runs at a time.
 
