@@ -92,11 +92,11 @@ put one store inside another.
 
 ### Editing
 
-`edit` hands the editor a decrypted temporary file and deletes it afterwards.
-Closing the terminal while the editor is open leaves that file in
-`$XDG_RUNTIME_DIR`, or in the system temp directory when that is unset. The
-editor may also keep its own copy of the text, for example in a swap or history
-file. Turn those off in `EDITOR` if that matters to you.
+`edit` hands the editor a decrypted temporary file and deletes it afterwards,
+unless saving fails. Closing the terminal while the editor is open leaves that
+file in `$XDG_RUNTIME_DIR`, or in the system temp directory when that is unset.
+The editor may also keep its own copy of the text, for example in a swap or
+history file. Turn those off in `EDITOR` if that matters to you.
 
 ### Re-encryption
 
