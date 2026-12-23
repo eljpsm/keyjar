@@ -1396,8 +1396,8 @@ fn an_unchanged_edit_does_not_replace_the_ciphertext() {
     assert_eq!(std::fs::read(path).unwrap(), before);
 }
 
-// Editors end a file with a newline. A key stored without one must not gain
-// it, and a value stored with one must keep it.
+// Editors end a file with a newline. A one-line key stored without one must not
+// gain it. A value stored with one, and any longer key, must keep it.
 #[test]
 fn edit_keeps_the_final_newline_as_it_was() {
     let jar = Sandbox::new();
@@ -1408,6 +1408,7 @@ fn edit_keeps_the_final_newline_as_it_was() {
     for (script, key, note) in [
         ("echo one > \"$1\"", &b"one"[..], &b"one\n"[..]),
         ("echo two > \"$1\"", b"two", b"two\n"),
+        ("seq 2 > \"$1\"", b"1\n2\n", b"1\n2\n"),
     ] {
         let editor = fake_editor(jar.home.as_path(), "editor", script);
         for (name, expected) in [("key", key), ("note", note)] {
@@ -1458,7 +1459,7 @@ fn an_edit_that_cannot_be_saved_is_kept() {
         ),
     );
     let out = jar
-        .command(&["edit", "k"])
+        .command(&["-q", "edit", "k"])
         .env("EDITOR", &editor)
         .env("XDG_RUNTIME_DIR", &runtime)
         .output()
@@ -1483,7 +1484,7 @@ fn edit_cleans_up_after_an_interrupt() {
     let editor = fake_editor(
         jar.home.as_path(),
         "editor",
-        "sleep 0.2; kill -INT $PPID; exit 1",
+        "sleep 0.2; kill -INT $PPID; kill -QUIT $PPID; kill -INT $$",
     );
     let out = jar
         .command(&["edit", "k"])

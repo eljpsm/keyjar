@@ -65,16 +65,15 @@ fn edit_with_editor_in(
         .arg(file.path())
         .spawn()
         .with_context(|| format!("running editor {program}"))?;
-    // Ctrl-C reaches keyjar too, and dying here would leave the plaintext
-    // behind. Set after the spawn, or the editor would inherit it.
-    let on_interrupt = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
-    let on_quit = unsafe { libc::signal(libc::SIGQUIT, libc::SIG_IGN) };
-    let status = child.wait();
+    // Ctrl-C reaches keyjar too, and dying before the edit is saved would leave
+    // the plaintext behind. Set after the spawn, or the editor would inherit it.
     unsafe {
-        libc::signal(libc::SIGINT, on_interrupt);
-        libc::signal(libc::SIGQUIT, on_quit);
+        libc::signal(libc::SIGINT, libc::SIG_IGN);
+        libc::signal(libc::SIGQUIT, libc::SIG_IGN);
     }
-    let status = status.with_context(|| format!("waiting for editor {program}"))?;
+    let status = child
+        .wait()
+        .with_context(|| format!("waiting for editor {program}"))?;
     if !status.success() {
         bail!("editor exited with {status}; value unchanged");
     }
@@ -82,8 +81,13 @@ fn edit_with_editor_in(
     // Re-read by path, not the held handle: vim and friends replace the
     // file by rename, leaving the original inode stale.
     let mut value = std::fs::read(file.path()).context("reading edited value")?;
-    // Editors end a file with a newline, which would break a one-line key.
-    if !initial.is_empty() && !initial.ends_with(b"\n") && value.ends_with(b"\n") {
+    // Editors end a file with a newline, which would break a one-line key. A
+    // PEM or SSH key needs it.
+    if !initial.is_empty()
+        && !initial.ends_with(b"\n")
+        && let Some((b'\n', line)) = value.split_last()
+        && !line.contains(&b'\n')
+    {
         value.pop();
     }
     if value == initial {
