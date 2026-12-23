@@ -28,7 +28,7 @@ pub enum Command {
     /// Store a value read from stdin, without echo on a terminal. Overwrites.
     Set {
         name: Name,
-        /// Read until EOF instead of a single line.
+        /// Keep every line. Without it, a second line is an error.
         #[arg(short, long)]
         multiline: bool,
     },

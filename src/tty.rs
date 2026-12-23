@@ -3,30 +3,66 @@
 //! restores the terminal from Drop, so a panic or early return cannot leave
 //! the shell echo-less.
 
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{BufRead, IsTerminal, Read, Write};
 use std::os::fd::AsRawFd;
 
-use anyhow::Context;
+use anyhow::{Context, bail};
+
+/// Linux cuts a longer terminal line to this many bytes without a word.
+const TERMINAL_LINE_MAX: usize = 4095;
 
 /// Read a secret from stdin. On a terminal the input is not echoed; from a
 /// pipe it is read plainly. Single-line mode strips the trailing newline,
-/// multiline reads to EOF verbatim.
+/// multiline reads to EOF verbatim. Input that is empty or would be stored
+/// only in part is an error, since `set` overwrites.
 pub(crate) fn read_secret(name: &str, multiline: bool, quiet: bool) -> anyhow::Result<Vec<u8>> {
     let stdin = std::io::stdin();
-    if !stdin.is_terminal() {
-        return read_plain(&mut stdin.lock(), multiline);
+    let (value, more) = if stdin.is_terminal() {
+        read_hidden(&stdin, name, multiline, quiet)?
+    } else {
+        let mut input = stdin.lock();
+        let value = read_plain(&mut input, multiline)?;
+        // Blank lines are dropped. They are no part of a one-line secret.
+        let more = input
+            .bytes()
+            .any(|byte| !byte.is_ok_and(|byte| byte.is_ascii_whitespace()));
+        (value, more)
+    };
+    if more {
+        bail!("more than one line; {name} not changed. Use --multiline to store them all");
     }
+    if value.is_empty() {
+        bail!("empty value; {name} not changed");
+    }
+    Ok(value)
+}
+
+/// The value, and whether more lines followed it.
+fn read_hidden(
+    stdin: &std::io::Stdin,
+    name: &str,
+    multiline: bool,
+    quiet: bool,
+) -> anyhow::Result<(Vec<u8>, bool)> {
+    let guard = NoEcho::engage(stdin.as_raw_fd()).context("disabling echo")?;
     if !quiet {
         let hint = if multiline { " (end with ^D)" } else { "" };
         eprint!("value for {name}{hint}: ");
         std::io::stderr().flush()?;
     }
-    let guard = NoEcho::engage(stdin.as_raw_fd()).context("disabling echo")?;
     let value = read_plain(&mut stdin.lock(), multiline);
+    let more = !multiline && guard.discard_rest(&mut stdin.lock());
     drop(guard);
     // The terminal swallowed the enter keypress along with the input.
     eprintln!();
-    value
+    let value = value?;
+    if value
+        .split(|&byte| byte == b'\n')
+        .any(|line| line.len() >= TERMINAL_LINE_MAX)
+    {
+        bail!("line too long for a terminal; {name} not changed. Pipe the value in instead");
+    }
+    Ok((value, more))
 }
 
 fn read_plain(input: &mut impl BufRead, multiline: bool) -> anyhow::Result<Vec<u8>> {
@@ -79,7 +115,25 @@ impl NoEcho {
         if unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &hidden) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
+        // The shell turns echo back on when a suspended job resumes, so Ctrl-Z
+        // cancels like Ctrl-C.
+        unsafe { libc::signal(libc::SIGTSTP, interrupt as *const () as libc::sighandler_t) };
         Ok(NoEcho { fd, original })
+    }
+
+    /// Read and drop the rest of a paste until it pauses. Left alone, it would
+    /// reach the shell and its history. True if it held more than blank lines.
+    fn discard_rest(&self, input: &mut impl BufRead) -> bool {
+        // Without ICANON a last line with no newline is readable too. VMIN and
+        // VTIME end the input after 0.1 s of silence.
+        let mut raw = without_echo(self.original);
+        raw.c_lflag &= !libc::ICANON;
+        raw.c_cc[libc::VMIN] = 0;
+        raw.c_cc[libc::VTIME] = 1;
+        unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &raw) };
+        let mut rest = Vec::new();
+        let _ = input.read_to_end(&mut rest);
+        !rest.trim_ascii().is_empty()
     }
 }
 
@@ -87,6 +141,10 @@ impl Drop for NoEcho {
     fn drop(&mut self) {
         unsafe { libc::tcsetattr(self.fd, libc::TCSAFLUSH, &self.original) };
     }
+}
+
+extern "C" fn interrupt(_: libc::c_int) {
+    unsafe { libc::raise(libc::SIGINT) };
 }
 
 /// Clear ECHO only. ICANON stays on so line editing keeps working while the
