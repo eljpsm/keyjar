@@ -3,7 +3,7 @@
 //! restores the terminal from Drop, so a panic or early return cannot leave
 //! the shell echo-less.
 
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{BufRead, IsTerminal, Read, Write};
 use std::os::fd::AsRawFd;
 
 use anyhow::{Context, bail};
@@ -22,7 +22,10 @@ pub(crate) fn read_secret(name: &str, multiline: bool, quiet: bool) -> anyhow::R
     } else {
         let mut input = stdin.lock();
         let value = read_plain(&mut input, multiline)?;
-        let more = !input.fill_buf().context("reading stdin")?.is_empty();
+        // Blank lines are dropped. They are no part of a one-line secret.
+        let more = input
+            .bytes()
+            .any(|byte| !byte.is_ok_and(|byte| byte.is_ascii_whitespace()));
         (value, more)
     };
     if more {
@@ -48,7 +51,7 @@ fn read_hidden(
         std::io::stderr().flush()?;
     }
     let value = read_plain(&mut stdin.lock(), multiline);
-    let more = !multiline && guard.discard_rest();
+    let more = !multiline && guard.discard_rest(&mut stdin.lock());
     drop(guard);
     // The terminal swallowed the enter keypress along with the input.
     eprintln!();
@@ -100,7 +103,6 @@ pub(crate) fn confirm(prompt: &str) -> anyhow::Result<bool> {
 struct NoEcho {
     fd: i32,
     original: libc::termios,
-    on_suspend: libc::sighandler_t,
 }
 
 impl NoEcho {
@@ -113,46 +115,36 @@ impl NoEcho {
         if unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &hidden) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
-        // The shell turns echo back on when a suspended job resumes.
-        let on_suspend = unsafe { libc::signal(libc::SIGTSTP, libc::SIG_IGN) };
-        Ok(NoEcho {
-            fd,
-            original,
-            on_suspend,
-        })
+        // The shell turns echo back on when a suspended job resumes, so Ctrl-Z
+        // cancels like Ctrl-C.
+        unsafe { libc::signal(libc::SIGTSTP, interrupt as *const () as libc::sighandler_t) };
+        Ok(NoEcho { fd, original })
     }
 
     /// Read and drop the rest of a paste until it pauses. Left alone, it would
-    /// reach the shell and its history. True if there was any.
-    fn discard_rest(&self) -> bool {
-        // Without ICANON a last line with no newline is readable too.
+    /// reach the shell and its history. True if it held more than blank lines.
+    fn discard_rest(&self, input: &mut impl BufRead) -> bool {
+        // Without ICANON a last line with no newline is readable too. VMIN and
+        // VTIME end the input after 0.1 s of silence.
         let mut raw = without_echo(self.original);
         raw.c_lflag &= !libc::ICANON;
-        raw.c_cc[libc::VMIN] = 1;
+        raw.c_cc[libc::VMIN] = 0;
+        raw.c_cc[libc::VTIME] = 1;
         unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &raw) };
-        let mut input = libc::pollfd {
-            fd: self.fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let mut buf = [0u8; 4096];
-        let mut more = false;
-        while unsafe { libc::poll(&mut input, 1, 50) } > 0
-            && unsafe { libc::read(self.fd, buf.as_mut_ptr().cast(), buf.len()) } > 0
-        {
-            more = true;
-        }
-        more
+        let mut rest = Vec::new();
+        let _ = input.read_to_end(&mut rest);
+        !rest.trim_ascii().is_empty()
     }
 }
 
 impl Drop for NoEcho {
     fn drop(&mut self) {
-        unsafe {
-            libc::tcsetattr(self.fd, libc::TCSAFLUSH, &self.original);
-            libc::signal(libc::SIGTSTP, self.on_suspend);
-        }
+        unsafe { libc::tcsetattr(self.fd, libc::TCSAFLUSH, &self.original) };
     }
+}
+
+extern "C" fn interrupt(_: libc::c_int) {
+    unsafe { libc::raise(libc::SIGINT) };
 }
 
 /// Clear ECHO only. ICANON stays on so line editing keeps working while the

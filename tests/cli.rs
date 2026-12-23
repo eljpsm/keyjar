@@ -216,7 +216,7 @@ fn terminal_set_hides_input_and_restores_echo() {
     let jar = Sandbox::new();
     let mut child = PtyChild::spawn(jar.command(&["set", "terminal"]));
     child.read_until(b"value for terminal: ");
-    child.write(b"hidden-value\n");
+    child.write(b"hidden-value\n\n");
     let out = child.finish();
 
     assert!(
@@ -232,17 +232,16 @@ fn terminal_set_hides_input_and_restores_echo() {
 }
 
 // The shell restores its own terminal settings when a job resumes, so a
-// suspended prompt would come back with echo on.
+// suspended prompt would come back with echo on. Ignoring Ctrl-Z would store
+// the `fg` typed next.
 #[test]
-fn terminal_set_ignores_suspend() {
+fn terminal_set_is_cancelled_by_suspend() {
     let jar = Sandbox::new();
     let mut child = PtyChild::spawn(jar.command(&["set", "terminal"]));
     child.read_until(b"value for terminal: ");
     let pid = child.child.id() as libc::pid_t;
     assert_eq!(unsafe { libc::kill(pid, libc::SIGTSTP) }, 0);
-    child.write(b"hidden-value\n");
-    assert!(child.finish().status.success());
-    assert_eq!(jar.run(&["get", "terminal"]).stdout, b"hidden-value");
+    assert_eq!(child.finish().status.signal(), Some(libc::SIGINT));
 }
 
 #[test]
@@ -250,14 +249,24 @@ fn terminal_set_refuses_values_it_would_cut() {
     let jar = Sandbox::new();
     jar.set("terminal", b"old\n");
     let long = [&[b'x'; 5000][..], b"\n"].concat();
-    for (input, expected) in [
-        (&b"\n"[..], "empty value"),
-        (b"first\nsecond\n", "more than one line"),
-        (b"first\nno newline", "more than one line"),
-        (&long, "too long"),
+    let long_multiline = [&long[..], b"\x04"].concat();
+    for (args, input, expected) in [
+        (&["set", "terminal"][..], &b"\n"[..], "empty value"),
+        (
+            &["set", "terminal"],
+            b"first\nsecond\n",
+            "more than one line",
+        ),
+        (
+            &["set", "terminal"],
+            b"first\nno newline",
+            "more than one line",
+        ),
+        (&["set", "terminal"], &long, "too long"),
+        (&["set", "-m", "terminal"], &long_multiline, "too long"),
     ] {
-        let mut child = PtyChild::spawn(jar.command(&["set", "terminal"]));
-        child.read_until(b"value for terminal: ");
+        let mut child = PtyChild::spawn(jar.command(args));
+        child.read_until(b"value for terminal");
         child.write(input);
         let out = child.finish();
         let transcript = String::from_utf8_lossy(&out.transcript);
@@ -266,6 +275,22 @@ fn terminal_set_refuses_values_it_would_cut() {
         assert!(out.echo_enabled);
         assert_eq!(jar.run(&["get", "terminal"]).stdout, b"old");
     }
+}
+
+// The rest of a paste arrives in pieces. Anything keyjar leaves behind is
+// echoed, and would reach the shell and its history.
+#[test]
+fn terminal_set_swallows_the_rest_of_a_paste() {
+    let jar = Sandbox::new();
+    let mut child = PtyChild::spawn(jar.command(&["set", "terminal"]));
+    child.read_until(b"value for terminal: ");
+    for _ in 0..10 {
+        child.write(b"pasted\n");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let out = child.finish();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&out.transcript).contains("pasted"));
 }
 
 #[test]
@@ -304,11 +329,12 @@ fn terminal_rm_honors_decline_and_confirmation() {
 #[test]
 fn set_then_get_round_trips_the_exact_bytes() {
     let jar = Sandbox::new();
-    jar.set("openai", b"sk-123\n");
+    jar.set("openai", b"sk-123\n\n");
 
     let out = jar.run(&["get", "openai"]);
     assert_eq!(code(&out), 0);
-    // The newline that ended the input line is not part of the value.
+    // The newline that ended the input line, and any blank line after it, is
+    // not part of the value.
     assert_eq!(out.stdout, b"sk-123");
 
     let out = jar.run(&["get", "openai", "-n"]);
