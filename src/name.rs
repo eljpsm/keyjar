@@ -140,13 +140,14 @@ pub(crate) fn env_pairs(
 }
 
 /// Single quotes preserve newlines and every shell metacharacter, so values
-/// survive `eval "$(keyjar env ...)"` byte for byte.
+/// survive `eval "$(keyjar env ...)"` byte for byte. A backslash goes outside
+/// them, since fish treats it as an escape inside.
 pub(crate) fn shell_quote(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('\'');
     for c in value.chars() {
-        if c == '\'' {
-            out.push_str("'\\''");
+        if c == '\'' || c == '\\' {
+            out.extend(["'\\", c.encode_utf8(&mut [0; 4]), "'"]);
         } else {
             out.push(c);
         }
@@ -249,9 +250,10 @@ mod tests {
     }
 
     #[test]
-    fn quoting_survives_quotes_newlines_and_dollars() {
+    fn quoting_survives_quotes_newlines_dollars_and_backslashes() {
         assert_eq!(shell_quote("plain"), "'plain'");
         assert_eq!(shell_quote("it's"), "'it'\\''s'");
         assert_eq!(shell_quote("a\nb$`"), "'a\nb$`'");
+        assert_eq!(shell_quote("a\\"), "'a'\\\\''");
     }
 }
