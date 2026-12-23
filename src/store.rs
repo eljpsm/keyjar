@@ -518,21 +518,16 @@ mod tests {
         assert_eq!(store.list(None).unwrap(), names(&["openai", "work/aws"]));
     }
 
-    // A file under a folder that is not a valid name part is no entry. The
-    // mode stands in for lost+found, which only root can read.
+    // A file under a folder that is not a valid name part is no entry. Reading
+    // this one would fail on the link.
     #[test]
     fn listing_does_not_enter_folders_that_cannot_hold_entries() {
-        use std::os::unix::fs::PermissionsExt;
-
         let (_dir, store) = temp_store();
         store.write(&name("openai"), &recipient(), b"c").unwrap();
         let folder = store.dir.join("lost+found");
         std::fs::create_dir(&folder).unwrap();
-        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let listed = store.list(None);
-        // Or the temp directory could not be cleaned up.
-        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(listed.unwrap(), names(&["openai"]));
+        std::os::unix::fs::symlink("missing", folder.join("link")).unwrap();
+        assert_eq!(store.list(None).unwrap(), names(&["openai"]));
     }
 
     // Skipping these would let rekey retire the only key that opens what is

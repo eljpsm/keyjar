@@ -552,9 +552,17 @@ fn interrupted_rekey_message(identity: &std::path::Path, new_path: &std::path::P
              delete it once every entry in every store reads"
         );
     }
+    let old = paths::identity_sibling(identity, ".old");
+    if old.exists() {
+        return format!(
+            "an interrupted rekey left {new}. {} may be another store's only key; \
+             move it somewhere safe and rerun",
+            old.display()
+        );
+    }
     format!(
         "an interrupted rekey left {new}; finish it: mv {id} {id}.old && mv {new} {id}, \
-         then run `keyjar --store DIR rekey` in each store"
+         then run `keyjar --store DIR rekey` in each store keyjar cannot read"
     )
 }
 

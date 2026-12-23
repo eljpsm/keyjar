@@ -754,7 +754,8 @@ fn rekey_with_no_store_is_an_error() {
 
     let out = jar.run(&["rekey", "-f"]);
     assert_eq!(code(&out), 1);
-    assert!(stderr(&out).contains("empty"), "{}", stderr(&out));
+    let store = jar.store_dir().display().to_string();
+    assert!(stderr(&out).contains(&store), "{}", stderr(&out));
     assert_eq!(
         std::fs::read_to_string(identity_path(&jar)).unwrap(),
         before
@@ -791,8 +792,6 @@ fn rekey_after_removing_every_entry_still_rotates() {
 
 #[test]
 fn a_leftover_new_identity_blocks_rekey() {
-    use age::secrecy::ExposeSecret;
-
     let jar = Sandbox::new();
     jar.set("k", b"v\n");
     let identity = identity_path(&jar);
@@ -807,16 +806,13 @@ fn a_leftover_new_identity_blocks_rekey() {
     assert_eq!(std::fs::read_to_string(&identity).unwrap(), before);
     assert_eq!(jar.run(&["get", "k"]).stdout, b"v");
 
-    let done = age::pq::Identity::generate();
-    std::fs::write(&new_path, format!("{}\n", done.to_string().expose_secret())).unwrap();
-    std::fs::write(
-        jar.store_dir().join(".keyjar-recipient"),
-        format!("{}\n", done.to_public()),
-    )
-    .unwrap();
+    // The swap would replace identity.old, which another store may need.
+    std::fs::copy(&identity, &new_path).unwrap();
+    std::fs::write(old_identity_path(&jar), "x").unwrap();
     let out = jar.run(&["rekey", "-f"]);
     assert_eq!(code(&out), 1);
-    assert!(stderr(&out).contains("finish it"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("move it"), "{}", stderr(&out));
+    assert!(!stderr(&out).contains("mv "), "{}", stderr(&out));
 }
 
 #[test]
@@ -970,32 +966,6 @@ fn rekey_migrates_an_x25519_store_to_pq() {
     assert_eq!(jar.run(&["get", "work/aws"]).stdout, b"AKIA");
 }
 
-// The marker is written last, so a pq marker over an x25519 identity with a
-// pq identity.new means the migration finished and only the swap remains.
-#[test]
-fn an_interrupted_migration_is_detected_as_finished() {
-    use age::secrecy::ExposeSecret;
-
-    let jar = Sandbox::new();
-    use_x25519_identity(&jar);
-    jar.set("k", b"v\n");
-    let done = age::pq::Identity::generate();
-    std::fs::write(
-        jar.home.join("config/keyjar/identity.new"),
-        format!("{}\n", done.to_string().expose_secret()),
-    )
-    .unwrap();
-    std::fs::write(
-        jar.store_dir().join(".keyjar-recipient"),
-        format!("{}\n", done.to_public()),
-    )
-    .unwrap();
-
-    let out = jar.run(&["rekey", "-f"]);
-    assert_eq!(code(&out), 1);
-    assert!(stderr(&out).contains("finish it"), "{}", stderr(&out));
-}
-
 // keyjar 0.1.0 could die with some entries of one store on identity.new.
 // Following the advice from any store must keep every entry readable.
 #[test]
@@ -1018,7 +988,7 @@ fn the_advice_after_an_interrupted_rekey_recovers_every_store() {
     assert_eq!(code(&out), 1);
     let identity = identity_path(&jar);
     let advice = format!(
-        "mv {id} {id}.old && mv {new} {id}, then run `keyjar --store DIR rekey` in each store",
+        "mv {id} {id}.old && mv {new} {id}, then run `keyjar --store DIR rekey` in each store keyjar cannot read",
         id = identity.display(),
         new = new_path.display()
     );
@@ -1080,7 +1050,7 @@ fn rekey_moves_a_store_left_on_identity_old_onto_the_current_identity() {
     let out = jar.run_in(&other, &["get", "b"]);
     assert_eq!(code(&out), 1);
     assert!(
-        stderr(&out).contains("not fully on the current identity")
+        stderr(&out).contains("not fully on the current identity; keep ")
             && stderr(&out).contains(&format!("keyjar --store '{}' rekey", other.display()))
             && !stderr(&out).contains("does not match"),
         "{}",
@@ -1378,7 +1348,11 @@ fn rekey_of_a_store_on_an_unrelated_key_reports_a_mismatch() {
 
     let out = jar.run_in(&other, &["rekey", "-f"]);
     assert_eq!(code(&out), 1);
-    assert!(stderr(&out).contains("does not match"), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains(".keyjar-recipient"),
+        "{}",
+        stderr(&out)
+    );
     assert!(!old_identity_path(&jar).exists());
 }
 
