@@ -40,14 +40,14 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
             name,
             force,
             newline,
-        } => get(&store, &name, force, newline, quiet),
-        Command::Show { name } => show(&store, &name, quiet),
+        } => get(&store, &name, force, newline),
+        Command::Show { name } => show(&store, &name),
         Command::Ls { prefix } => ls(&store, prefix.as_ref()),
         Command::Rm { name, force } => rm(&store, &name, force, quiet),
         Command::Mv { old, new, force } => mv(&store, &old, &new, force, quiet),
         Command::Edit { name } => edit(&store, &name, quiet),
-        Command::Env { prefix } => env(&store, prefix.as_ref(), quiet),
-        Command::Run { prefix, cmd } => run_cmd(&store, prefix.as_ref(), &cmd, quiet),
+        Command::Env { prefix } => env(&store, prefix.as_ref()),
+        Command::Run { prefix, cmd } => run_cmd(&store, prefix.as_ref(), &cmd),
         Command::Rekey { force } => rekey(&store, force, quiet),
     };
     result.map_err(|err| explain_wrong_identity(&store, err))
@@ -90,17 +90,11 @@ fn set(store: &Store, name: &Name, multiline: bool, quiet: bool) -> anyhow::Resu
     Ok(ExitCode::SUCCESS)
 }
 
-fn get(
-    store: &Store,
-    name: &Name,
-    force: bool,
-    newline: bool,
-    quiet: bool,
-) -> anyhow::Result<ExitCode> {
+fn get(store: &Store, name: &Name, force: bool, newline: bool) -> anyhow::Result<ExitCode> {
     if let Some(refusal) = get_refusal(std::io::stdout().is_terminal(), force) {
         bail!("{refusal}");
     }
-    let value = read_entry(store, name, quiet)?;
+    let value = read_entry(store, name)?;
     let mut stdout = std::io::stdout().lock();
     stdout.write_all(&value)?;
     if newline {
@@ -120,8 +114,8 @@ fn get_refusal(stdout_is_tty: bool, force: bool) -> Option<&'static str> {
     }
 }
 
-fn show(store: &Store, name: &Name, quiet: bool) -> anyhow::Result<ExitCode> {
-    let value = read_entry(store, name, quiet)?;
+fn show(store: &Store, name: &Name) -> anyhow::Result<ExitCode> {
+    let value = read_entry(store, name)?;
     let mut stdout = std::io::stdout().lock();
     stdout.write_all(&value)?;
     if needs_final_newline(&value) {
@@ -237,10 +231,10 @@ fn store_edit(store: &Store, name: &Name, value: &[u8]) -> anyhow::Result<()> {
     )
 }
 
-fn env(store: &Store, namespace: Option<&Namespace>, quiet: bool) -> anyhow::Result<ExitCode> {
+fn env(store: &Store, namespace: Option<&Namespace>) -> anyhow::Result<ExitCode> {
     // Printed only once complete: eval would apply the lines before an error.
     let mut exports = String::new();
-    for (var, _, value) in decrypted_pairs(store, namespace, quiet)? {
+    for (var, _, value) in decrypted_pairs(store, namespace)? {
         let value = String::from_utf8(value)
             .map_err(|e| anyhow::anyhow!("value for {var} is not valid UTF-8: {e}"))?;
         exports += &format!("export {var}={}\n", name::shell_quote(&value));
@@ -257,9 +251,8 @@ fn run_cmd(
     store: &Store,
     namespace: Option<&Namespace>,
     cmd: &[String],
-    quiet: bool,
 ) -> anyhow::Result<ExitCode> {
-    let pairs = decrypted_pairs(store, namespace, quiet)?;
+    let pairs = decrypted_pairs(store, namespace)?;
     let mut command = std::process::Command::new(&cmd[0]);
     command.args(&cmd[1..]).envs(
         pairs
@@ -274,7 +267,6 @@ fn run_cmd(
 fn decrypted_pairs(
     store: &Store,
     namespace: Option<&Namespace>,
-    quiet: bool,
 ) -> anyhow::Result<Vec<(String, Name, Vec<u8>)>> {
     // Nothing selected means nothing to decrypt, so do not demand an identity.
     // `keyjar run -- cmd` stays usable before the first secret exists. A
@@ -285,7 +277,7 @@ fn decrypted_pairs(
         }
         return Ok(Vec::new());
     }
-    let identity = existing_identity(store, quiet)?;
+    let identity = existing_identity()?;
     let entries = store.snapshot(namespace, &identity.recipient())?;
     let names: Vec<_> = entries.iter().map(|(name, _)| name.clone()).collect();
     let pairs = name::env_pairs(&names, namespace)?;
@@ -319,10 +311,6 @@ fn decrypted_pairs(
 fn rekey(store: &Store, force: bool, quiet: bool) -> anyhow::Result<ExitCode> {
     let identity_path = paths::identity_path()?;
     let old_path = paths::identity_sibling(&identity_path, ".old");
-    let new_path = paths::identity_sibling(&identity_path, ".new");
-    if new_path.exists() {
-        bail!("{}", interrupted_rekey_message(&identity_path, &new_path));
-    }
     // Fail on a missing identity before the lock file can create anything.
     crypt::load_identity(&identity_path)?;
     let _lock = lock_identity(&identity_path)?;
@@ -377,17 +365,11 @@ fn rekey(store: &Store, force: bool, quiet: bool) -> anyhow::Result<ExitCode> {
         check_entries(store, &old_identity, &old_path)?;
         check_old_key(&old_identity, &old_path)?;
     }
-    // Rekeying from an older kind is the migration to the current one. Say so.
-    let migration = (!old_identity.is_current())
-        .then(|| format!(" from {} to {}", old_identity.kind(), crypt::CURRENT));
-    let migration = migration.as_deref().unwrap_or("");
     if !force {
         if !std::io::stdin().is_terminal() {
             bail!("refusing to rekey without --force when stdin is not a terminal");
         }
-        if !tty::confirm(&format!(
-            "keyjar: re-encrypt the store{migration} and replace the identity? [y/N] "
-        ))? {
+        if !tty::confirm("keyjar: re-encrypt the store and replace the identity? [y/N] ")? {
             // Declining is not an error.
             return Ok(ExitCode::SUCCESS);
         }
@@ -418,7 +400,7 @@ fn rekey(store: &Store, force: bool, quiet: bool) -> anyhow::Result<ExitCode> {
         },
     )?;
     let entries = if count == 1 { "entry" } else { "entries" };
-    notice(quiet, format_args!("rekeyed {count} {entries}{migration}"));
+    notice(quiet, format_args!("rekeyed {count} {entries}"));
     notice(
         quiet,
         format_args!(
@@ -559,37 +541,8 @@ fn move_store(
     Ok(ExitCode::SUCCESS)
 }
 
-/// keyjar 0.1.0 rotated through identity.new, and a crash could leave it
-/// behind. Any store may have entries on either key by then, so the advice
-/// keeps both: after the swap, rekey moves whatever is left.
-fn interrupted_rekey_message(identity: &std::path::Path, new_path: &std::path::Path) -> String {
-    let (id, new) = (identity.display(), new_path.display());
-    // The swap renamed identity away before installing identity.new.
-    if !identity.exists() {
-        return format!("an interrupted rekey left {new} and no {id}; finish it: mv {new} {id}");
-    }
-    if crypt::load_identity(new_path).is_err() {
-        return format!(
-            "an interrupted rekey left {new}, which holds no usable key; \
-             delete it once every entry in every store reads"
-        );
-    }
-    let old = paths::identity_sibling(identity, ".old");
-    if old.exists() {
-        return format!(
-            "an interrupted rekey left {new}. {} may be another store's only key; \
-             move it somewhere safe and rerun",
-            old.display()
-        );
-    }
-    format!(
-        "an interrupted rekey left {new}; finish it: mv {id} {id}.old && mv {new} {id}, \
-         then run `keyjar --store DIR rekey` in each store keyjar cannot read"
-    )
-}
-
-fn read_entry(store: &Store, name: &Name, quiet: bool) -> anyhow::Result<Vec<u8>> {
-    let identity = existing_identity(store, quiet)?;
+fn read_entry(store: &Store, name: &Name) -> anyhow::Result<Vec<u8>> {
+    let identity = existing_identity()?;
     let Some(ciphertext) = store.read(name, &identity.recipient())? else {
         bail!("no entry named {name}");
     };
@@ -602,7 +555,7 @@ fn identity(store: &Store, quiet: bool) -> anyhow::Result<crypt::Identity> {
     // A new key could never open a store that already has one. The marker is
     // read first: a concurrent first use creates the identity before it.
     if store.bound_recipient()?.is_some() && !path.try_exists()? {
-        crypt::refuse_beside_leftover_keys(&path)?;
+        crypt::refuse_beside_old_key(&path)?;
         bail!(
             "no identity at {}; {} names the key this store needs",
             path.display(),
@@ -616,30 +569,12 @@ fn identity(store: &Store, quiet: bool) -> anyhow::Result<crypt::Identity> {
             format_args!("created identity at {}", path.display()),
         );
     }
-    suggest_rekey(store, &identity, quiet);
     Ok(identity)
 }
 
 /// For reads. Entries exist, so the identity must too.
-fn existing_identity(store: &Store, quiet: bool) -> anyhow::Result<crypt::Identity> {
-    let identity = crypt::load_identity(&paths::identity_path()?)?;
-    suggest_rekey(store, &identity, quiet);
-    Ok(identity)
-}
-
-/// Scripts that only ever read would otherwise never learn their key kind is
-/// on its way out. rekey loads its identity directly, so it never nags.
-fn suggest_rekey(store: &Store, identity: &crypt::Identity, quiet: bool) {
-    if !identity.is_current() {
-        notice(
-            quiet,
-            format_args!(
-                "identity is {}, which a later keyjar drops; run `{}`",
-                identity.kind(),
-                rekey_command(store)
-            ),
-        );
-    }
+fn existing_identity() -> anyhow::Result<crypt::Identity> {
+    crypt::load_identity(&paths::identity_path()?)
 }
 
 /// Names the store, since plain `keyjar rekey` acts on the default one.
