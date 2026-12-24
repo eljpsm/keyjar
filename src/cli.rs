@@ -1,5 +1,9 @@
 //! The clap surface. Doc comments here are the --help text, so they speak to
 //! the user. Maintainer notes belong in app.
+//!
+//! clap does not wrap text here, so long help is verbatim and broken by hand at
+//! 80 columns. Verbatim keeps a final period, so its first line has none, to
+//! match the other commands in -h.
 
 use std::path::PathBuf;
 
@@ -7,9 +11,17 @@ use clap::{Parser, Subcommand};
 
 use crate::name::{Name, Namespace};
 
-/// A minimal CLI stash for API keys and small secrets.
+/// A minimal CLI stash for API keys and small secrets
+///
+/// A store belongs to the identity that first wrote to it. To move or back up a
+/// store, copy the whole directory. To keep it elsewhere, link the whole directory,
+/// not parts of it. Do not put one store inside another.
+///
+/// The identity is a standard post-quantum age identity (AGE-SECRET-KEY-PQ-1...).
+/// An age or rage release that supports those can open an entry file:
+/// age -d -i ~/.config/keyjar/identity FILE.age
 #[derive(Debug, Parser)]
-#[command(name = "keyjar", version)]
+#[command(name = "keyjar", version, verbatim_doc_comment)]
 pub struct Cli {
     /// Store directory (default: $KEYJAR_STORE, then $XDG_DATA_HOME/keyjar).
     #[arg(long, global = true, value_name = "PATH")]
@@ -61,14 +73,41 @@ pub enum Command {
         #[arg(short, long)]
         force: bool,
     },
-    /// Edit a value in $EDITOR. Creates the entry if it does not exist.
+    /// Edit a value in $EDITOR. Creates the entry if it does not exist
+    ///
+    /// The editor gets a decrypted temporary file in $XDG_RUNTIME_DIR, or in the system
+    /// temp directory if that cannot be used. keyjar deletes the file afterwards. It
+    /// stays behind if the edit cannot be saved, or if the terminal is closed while the
+    /// editor is open.
+    ///
+    /// The editor may keep copies of its own, such as a swap or history file. Turn
+    /// those off in EDITOR if that matters to you.
+    #[command(verbatim_doc_comment)]
     Edit { name: Name },
-    /// Print export lines for eval.
+    /// Print export lines for eval
+    ///
+    /// Each name becomes a variable in uppercase, with _ for anything that is not a
+    /// letter or digit. A prefix is stripped first. work/aws-access-key becomes
+    /// AWS_ACCESS_KEY with the prefix work, and WORK_AWS_ACCESS_KEY without one. A
+    /// prefix that matches no entry is an error.
+    ///
+    /// Shells reserve some names and may ignore an eval that sets them, such as
+    /// USERNAME in zsh. keyjar run does not have this problem.
+    #[command(verbatim_doc_comment)]
     Env {
         /// Select strict descendants of this namespace.
         prefix: Option<Namespace>,
     },
-    /// Run a command with secrets added to its environment only.
+    /// Run a command with secrets added to its environment only
+    ///
+    /// Each name becomes a variable in uppercase, with _ for anything that is not a
+    /// letter or digit. A prefix is stripped first. work/aws-access-key becomes
+    /// AWS_ACCESS_KEY with the prefix work, and WORK_AWS_ACCESS_KEY without one. A
+    /// prefix that matches no entry is an error.
+    ///
+    /// keyjar replaces itself with the command, so the exit code and signals are the
+    /// command's own. Names that shells reserve, such as USERNAME in zsh, are set too.
+    #[command(verbatim_doc_comment)]
     Run {
         /// Select strict descendants of this namespace.
         prefix: Option<Namespace>,
@@ -76,7 +115,17 @@ pub enum Command {
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
     },
-    /// Re-encrypt every entry to a freshly generated identity.
+    /// Re-encrypt every entry to a freshly generated identity
+    ///
+    /// The new identity is of the kind keyjar currently creates. The previous one is
+    /// kept as identity.old. Stores share the identity, so any other store still needs
+    /// identity.old. Run keyjar --store DIR rekey in each of them before you delete it.
+    ///
+    /// Copies of a store made before the rekey still need the old key. Back it up first
+    /// if you have any.
+    ///
+    /// An interrupted rekey finishes when run again. Only one rekey runs at a time.
+    #[command(verbatim_doc_comment)]
     Rekey {
         /// Rekey without confirming.
         #[arg(short, long)]
