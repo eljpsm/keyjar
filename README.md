@@ -57,6 +57,18 @@ Both turn `work/aws-access-key` into `AWS_ACCESS_KEY`.
 Each entry is its own [age](https://age-encryption.org) encrypted file. The key
 that opens them, the identity, is made on first use.
 
+```mermaid
+flowchart LR
+    Set["keyjar set<br>work/aws-access-key"] --> Encrypt["Encrypt"]
+    Identity(["Identity"]) --> Encrypt
+    Encrypt --> Entry[("Store<br>work/aws-access-key.age")]
+    Entry --> Decrypt["Decrypt"]
+    Identity --> Decrypt
+    Decrypt -- get, show --> Value["The value"]
+    Decrypt -- run --> Command["AWS_ACCESS_KEY<br>for one command"]
+    Decrypt -- env --> Shell["AWS_ACCESS_KEY<br>for the whole shell"]
+```
+
 | What     | Where                              | Change with                 |
 | -------- | ---------------------------------- | --------------------------- |
 | Entries  | `$XDG_DATA_HOME/keyjar`            | `KEYJAR_STORE` or `--store` |
