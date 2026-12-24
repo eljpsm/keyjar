@@ -58,7 +58,7 @@ Each entry is its own [age](https://age-encryption.org) encrypted file. The key
 that opens them, the identity, is made on first use.
 
 ```mermaid
-flowchart LR
+flowchart TD
     Set["keyjar set<br>work/aws-access-key"] --> Encrypt["Encrypt"]
     Identity(["Identity"]) --> Encrypt
     Encrypt --> Entry[("Store<br>work/aws-access-key.age")]
