@@ -117,9 +117,9 @@ pub enum Command {
     },
     /// Re-encrypt every entry to a freshly generated identity
     ///
-    /// The new identity is of the kind keyjar currently creates. The previous one is
-    /// kept as identity.old. Stores share the identity, so any other store still needs
-    /// identity.old. Run keyjar --store DIR rekey in each of them before you delete it.
+    /// The previous identity is kept as identity.old. Stores share the identity, so any
+    /// other store still needs identity.old. Run keyjar --store DIR rekey in each of
+    /// them before you delete it.
     ///
     /// Copies of a store made before the rekey still need the old key. Back it up first
     /// if you have any.

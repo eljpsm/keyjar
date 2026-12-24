@@ -2,60 +2,32 @@
 //! standard age format so `age` and `rage` can read the store directly. A
 //! post-quantum identity needs an age or rage release that supports it.
 //!
-//! This is the only module that names age key types. Moving to a new kind is
-//! a new `Identity` variant plus `CURRENT` and `generate()`; `keyjar rekey`
-//! then migrates stores to it.
+//! This is the only module that names age key types.
 
 use std::path::Path;
 use std::str::FromStr;
 
+use age::pq;
 use age::secrecy::{ExposeSecret, SecretString};
-use age::{pq, x25519};
 use anyhow::{Context, anyhow, bail};
 
 use crate::files;
 use crate::paths;
 
-/// The kind keyjar creates. rekey moves stores to it.
-pub(crate) const CURRENT: &str = "pq";
-
-/// Every kind keyjar can read. Kinds other than `CURRENT` stay readable so
-/// existing stores keep working until `keyjar rekey` moves them.
-pub(crate) enum Identity {
-    X25519(x25519::Identity),
-    Pq(pq::Identity),
-}
+pub(crate) struct Identity(pq::Identity);
 
 impl Identity {
-    /// Must produce the `CURRENT` kind.
     pub(crate) fn generate() -> Self {
-        Identity::Pq(pq::Identity::generate())
-    }
-
-    pub(crate) fn kind(&self) -> &'static str {
-        match self {
-            Identity::X25519(_) => "x25519",
-            Identity::Pq(_) => "pq",
-        }
-    }
-
-    pub(crate) fn is_current(&self) -> bool {
-        self.kind() == CURRENT
+        Identity(pq::Identity::generate())
     }
 
     /// The public recipient string, as stored in a store's marker.
     pub(crate) fn recipient(&self) -> String {
-        match self {
-            Identity::X25519(identity) => identity.to_public().to_string(),
-            Identity::Pq(identity) => identity.to_public().to_string(),
-        }
+        self.0.to_public().to_string()
     }
 
     fn secret(&self) -> SecretString {
-        match self {
-            Identity::X25519(identity) => identity.to_string(),
-            Identity::Pq(identity) => identity.to_string(),
-        }
+        self.0.to_string()
     }
 }
 
@@ -74,27 +46,16 @@ pub(crate) fn load_or_create_identity(path: &Path) -> anyhow::Result<(Identity, 
             Ok((identity, IdentitySource::Existed))
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            refuse_beside_leftover_keys(path)?;
+            refuse_beside_old_key(path)?;
             generate_identity(path).with_context(|| format!("creating identity {}", path.display()))
         }
         Err(err) => Err(err).with_context(|| format!("reading identity {}", path.display())),
     }
 }
 
-/// A missing identity next to a leftover key means a rekey was cut short or
-/// a file was moved by hand. A fresh key here would strand every entry that
-/// the leftover key still opens.
-pub(crate) fn refuse_beside_leftover_keys(path: &Path) -> anyhow::Result<()> {
-    // identity.new first: rekey knows how to finish what left it.
-    let new = paths::identity_sibling(path, ".new");
-    if new.exists() {
-        bail!(
-            "no identity at {}, but {} exists; run `keyjar rekey` to see how to finish \
-             the interrupted rekey",
-            path.display(),
-            new.display()
-        );
-    }
+/// A missing identity next to identity.old means a file was moved by hand. A
+/// fresh key here would strand every entry that identity.old still opens.
+pub(crate) fn refuse_beside_old_key(path: &Path) -> anyhow::Result<()> {
     let old = paths::identity_sibling(path, ".old");
     if old.exists() {
         bail!(
@@ -166,43 +127,29 @@ pub(crate) fn holds_several_keys(path: &Path) -> anyhow::Result<bool> {
 
 /// Lines, `#` comments, first AGE-SECRET-KEY line wins. Hand-parsed to stay
 /// compatible with rage-keygen output without pulling in age's identity-file
-/// machinery. The prefix picks the kind, so a damaged key reports an error
-/// for its own kind rather than another's.
+/// machinery. The prefix check tells an unsupported kind from a damaged key.
 fn parse_identity(contents: &str) -> anyhow::Result<Identity> {
     for line in contents.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        return if line.starts_with("AGE-SECRET-KEY-PQ-") {
-            pq::Identity::from_str(line)
-                .map(Identity::Pq)
-                .map_err(|e| anyhow!(e))
-        } else if line.starts_with("AGE-SECRET-KEY-1") {
-            x25519::Identity::from_str(line)
-                .map(Identity::X25519)
-                .map_err(|e| anyhow!(e))
-        } else {
-            bail!("unsupported identity type")
-        };
+        if !line.starts_with("AGE-SECRET-KEY-PQ-") {
+            bail!("unsupported identity type");
+        }
+        return pq::Identity::from_str(line)
+            .map(Identity)
+            .map_err(|e| anyhow!(e));
     }
     bail!("no identity line found");
 }
 
 pub(crate) fn encrypt(identity: &Identity, plaintext: &[u8]) -> anyhow::Result<Vec<u8>> {
-    match identity {
-        Identity::X25519(identity) => age::encrypt(&identity.to_public(), plaintext),
-        Identity::Pq(identity) => age::encrypt(&identity.to_public(), plaintext),
-    }
-    .context("encrypting")
+    age::encrypt(&identity.0.to_public(), plaintext).context("encrypting")
 }
 
 pub(crate) fn decrypt(identity: &Identity, ciphertext: &[u8]) -> anyhow::Result<Vec<u8>> {
-    match identity {
-        Identity::X25519(identity) => age::decrypt(identity, ciphertext),
-        Identity::Pq(identity) => age::decrypt(identity, ciphertext),
-    }
-    .context("decrypting")
+    age::decrypt(&identity.0, ciphertext).context("decrypting")
 }
 
 #[cfg(test)]
@@ -247,32 +194,13 @@ mod tests {
             identity.secret().expose_secret()
         );
         let parsed = parse_identity(&contents).unwrap();
-        assert!(parsed.is_current());
         let ciphertext = encrypt(&parsed, b"x").unwrap();
         assert_eq!(decrypt(&identity, &ciphertext).unwrap(), b"x");
     }
 
-    // age's own x25519 test key. Fixed rather than generated because
-    // generating x25519 keys is deprecated.
-    const X25519_KEY: &str =
-        "AGE-SECRET-KEY-1GQ9778VQXMMJVE8SK7J6VT8UJ4HDQAJUVSFCWCM02D8GEWQ72PVQ2Y5J33";
-    const X25519_RECIPIENT: &str = "age1t7rxyev2z3rw82stdlrrepyc39nvn86l5078zqkf5uasdy86jp6svpy7pa";
-
-    // Identities from keyjar 0.1 must keep working until rekeyed.
     #[test]
-    fn an_x25519_identity_parses_and_round_trips() {
-        let identity = parse_identity(&format!("{X25519_KEY}\n")).unwrap();
-        assert_eq!(identity.kind(), "x25519");
-        assert!(!identity.is_current());
-        assert_eq!(identity.recipient(), X25519_RECIPIENT);
-        let ciphertext = encrypt(&identity, b"x").unwrap();
-        assert_eq!(decrypt(&identity, &ciphertext).unwrap(), b"x");
-    }
-
-    #[test]
-    fn a_generated_identity_is_the_current_kind() {
+    fn a_generated_identity_is_post_quantum() {
         let identity = Identity::generate();
-        assert_eq!(identity.kind(), CURRENT);
         assert!(identity.recipient().starts_with("age1pq1"));
     }
 
@@ -281,7 +209,6 @@ mod tests {
         assert!(parse_identity("").is_err());
         assert!(parse_identity("# only comments\n").is_err());
         assert!(parse_identity("AGE-SECRET-KEY-NOT-A-KEY").is_err());
-        assert!(parse_identity("AGE-SECRET-KEY-1NOTAKEY").is_err());
         assert!(parse_identity("AGE-SECRET-KEY-PQ-1NOTAKEY").is_err());
     }
 
