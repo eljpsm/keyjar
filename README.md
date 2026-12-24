@@ -22,37 +22,29 @@ page](https://github.com/eljpsm/keyjar/releases).
 ## Usage
 
 ```bash
-# Set a value.
-keyjar set openai               # prompts, input hidden
+keyjar set openai                # prompts, input hidden
+keyjar set work/aws-access-key   # names nest with /
+keyjar set -m tls/key < key.pem  # more than one line
 
-# Set a nested value.
-keyjar set work/aws-access-key  # names nest with /
-
-# Set a value with more than one line.
-keyjar set -m tls/key < key.pem
-
-# Get a value.
-keyjar get openai
-# Show a value.
-keyjar show openai
-# List values.
+keyjar get openai                # for scripts, no trailing newline
+keyjar show openai               # for reading in a terminal
 keyjar ls work
-
-# Remove a value.
-keyjar rm openai
-# Rename a value.
+keyjar edit openai
 keyjar mv openai work/openai
-# Edit a value.
-keyjar edit personal/notes
+keyjar rm openai
+```
 
-# Inject environment variables.
-eval "$(keyjar env work)"       # exports AWS_ACCESS_KEY=...
-# Run a command with injected environment variables.
+Use secrets as environment variables:
+
+```bash
+# For one command.
 keyjar run work -- terraform plan
 
-# Rotate to a fresh key, re-encrypting every entry.
-keyjar rekey
+# For the whole shell.
+eval "$(keyjar env work)"
 ```
+
+Both turn `work/aws-access-key` into `AWS_ACCESS_KEY`.
 
 | Exit code | Description                                                    |
 | --------- | -------------------------------------------------------------- |
@@ -60,58 +52,25 @@ keyjar rekey
 | `1`       | Runtime error (missing entry, wrong identity, failed decrypt). |
 | `2`       | Usage error (invalid name or arguments).                       |
 
-`run` replaces itself with the command, so its exit code and signals are the
-command's own. `get` prints no trailing newline and refuses a terminal; use
-`show` to read a value yourself.
-
-`env` and `run` uppercase each name into a variable and replace anything else
-with `_`. A prefix is stripped first, so `work/aws-access-key` becomes
-`AWS_ACCESS_KEY` under `keyjar env work` and `WORK_AWS_ACCESS_KEY` without one.
-A prefix that matches no entry is an error.
-
-Shells reserve some variable names and may ignore an `eval` that sets them, such
-as `USERNAME` in zsh. `run` is not affected.
-
 ## Storage
 
-Entries are individual [age](https://age-encryption.org) encrypted files under
-`$XDG_DATA_HOME/keyjar` (override with `KEYJAR_STORE` or `--store`). The key is
-generated on first use at `$XDG_CONFIG_HOME/keyjar/identity` (override with
-`KEYJAR_IDENTITY`). New keys are post-quantum (`AGE-SECRET-KEY-PQ-1...`).
+Each entry is its own [age](https://age-encryption.org) encrypted file. The key
+that opens them, the identity, is made on first use.
 
-It is a standard age identity, so `age -d -i ~/.config/keyjar/identity FILE.age`
-also works with an age or rage release that supports post-quantum keys. A store
-belongs to the identity that first wrote to it. Copy the directory whole to move
-or back it up.
+| What     | Where                              | Change with                 |
+| -------- | ---------------------------------- | --------------------------- |
+| Entries  | `$XDG_DATA_HOME/keyjar`            | `KEYJAR_STORE` or `--store` |
+| Identity | `$XDG_CONFIG_HOME/keyjar/identity` | `KEYJAR_IDENTITY`           |
+
+Back up both, in separate places. Without the identity, the entries cannot be
+opened.
 
 > [!WARNING]
-> Secret values are encrypted. Entry names, directory structure, file sizes, and
-> change history are not.
+> Only the values are encrypted. Entry names, file sizes and change history are
+> not.
 
-Back up the identity too, somewhere other than the store copy. Without it a copy
-cannot be opened.
-
-Link the whole store directory if you keep it elsewhere, not parts of it. Do not
-put one store inside another.
-
-### Editing
-
-`edit` hands the editor a decrypted temporary file and deletes it afterwards,
-unless saving fails. Closing the terminal while the editor is open leaves that
-file in `$XDG_RUNTIME_DIR`, or in the system temp directory when that is unset.
-The editor may also keep its own copy of the text, for example in a swap or
-history file. Turn those off in `EDITOR` if that matters to you.
-
-### Re-encryption
-
-`rekey` re-encrypts the store to a fresh key of the kind keyjar currently
-creates, and keeps the previous key at `identity.old`. The identity is shared
-across stores, so other stores stay on `identity.old`. Run
-`keyjar --store DIR rekey` in each of them to move it onto the current identity,
-then delete `identity.old`. Copies of a store made before the `rekey` still need
-the old key, so back it up first if you have any.
-
-An interrupted `rekey` finishes when run again. Only one `rekey` runs at a time.
+`keyjar rekey` moves every entry to a new identity and keeps the old one as
+`identity.old`. Other stores and older backups still need the old one.
 
 ## License
 
