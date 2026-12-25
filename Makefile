@@ -1,6 +1,6 @@
 .PHONY: build install test test-cli coverage coverage-html lint fmt hooks release
 
-VERSION = $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
+VERSION = $(shell git show HEAD:Cargo.toml | sed -n 's/^version = "\(.*\)"/\1/p')
 
 # Build the release binary.
 build:

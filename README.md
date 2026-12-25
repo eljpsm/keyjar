@@ -10,7 +10,7 @@ rather than logins. Unix only.
 cargo install --locked --git https://github.com/eljpsm/keyjar
 
 # With Nix:
-nix run github:eljpsm/keyjar
+nix profile add github:eljpsm/keyjar
 
 # From a clone (installs to ~/.cargo/bin):
 make install
